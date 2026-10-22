@@ -1,0 +1,21 @@
+name: Sync Fork
+
+on:
+  schedule:
+    # Roda todo dia às 4h da manhã (horário UTC)
+    - cron: '0 4 * * *'
+  workflow_dispatch: # Permite rodar manualmente se quiser
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Sincronizar com o repositório original
+        uses: repo-sync/github-sync@v2
+        with:
+          source_repo: "https://github.com/DGatoM/DG-Claw.git"
+          source_branch: "main"
+          destination_branch: "main"
+          github_token: ${{ secrets.GITHUB_TOKEN }}
