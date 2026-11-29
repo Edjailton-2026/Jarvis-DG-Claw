@@ -131,6 +131,20 @@ app.use(semParser(express.urlencoded({ extended: false })));
 // uma página de erro em inglês que ninguém no painel tinha como ler.
 app.use(semParser(express.json({ limit: '3mb' })));
 
+// Painel solto (sem o DG Claw Web na frente): as telas pedem os ícones, os tokens e a marca em /ds, /marca.css e /marca/*.
+// Atrás do Web (BASE preenchido) esses endereços são do Web, na raiz da mesma origem, e nada disto é montado.
+// A pasta vem do repositório (../web/public/ds): sem ela (instalação só do painel) os ícones simplesmente não aparecem.
+const DS_DIR = path.join(__dirname, '..', 'web', 'public', 'ds');
+if (!BASE && fs.existsSync(path.join(DS_DIR, 'icones.svg'))) {
+  app.use('/ds', express.static(DS_DIR, { index: false }));
+  app.get('/marca.css', (req, res) => res.type('text/css').send(''));
+  // Arquivos fixos, mas com teto de pedidos como o resto do painel que lê do disco.
+  const limiteMarca = rateLimit({ windowMs: 60000, max: 300 });
+  app.get('/marca/favicon', limiteMarca, (req, res) => res.sendFile(path.join(DS_DIR, 'marca-padrao', 'favicon.png')));
+  app.get('/marca/icone-app', limiteMarca, (req, res) => res.sendFile(path.join(DS_DIR, 'marca-padrao', 'icone-192.png')));
+  app.get('/marca/logo', limiteMarca, (req, res) => res.type('image/svg+xml').sendFile(path.join(DS_DIR, 'marca-padrao', 'logo.svg')));
+}
+
 // Tudo daqui pra baixo vive dentro de um router, montado no prefixo BASE lá embaixo
 // (`app.use(BASE || '/', router)`). Com BASE vazio o router monta em "/" e nada muda
 // pra quem já acessa http://IP:8300/; com BASE preenchido, o Express tira o prefixo
@@ -141,7 +155,8 @@ const router = express.Router();
 router.use('/api/', rateLimit({ windowMs: 60000, max: 120 }));
 
 // Cloudflare Access: entrada sem senha para quem o Access já conferiu (ver lib/cf-access.js).
-router.use(require('./lib/cf-access')({ auth }).cfAccessAuth);
+const cfAccess = require('./lib/cf-access')({ auth });
+router.use(cfAccess.cfAccessAuth);
 
 // Auth middleware: cookie de sessão, Access ou chave de API (Bearer)
 router.use(auth.requireAuth);
@@ -154,7 +169,19 @@ router.get('/login.html', (req, res) => html.renderLogin(req, res));
 // Static files: só o que NÃO precisa de template (css/js/assets). `index: false` pra
 // nunca deixar o express.static servir o index.html CRU (sem {{BASE}} trocado); as duas
 // rotas acima, registradas antes, já respondem por "/" de qualquer forma.
-router.use(express.static(html.PUBLIC_DIR, { index: false }));
+// Arquivo pedido com ?v=<versão> (o index.html põe a versão nos css/js) é guardado pelo navegador por um ano:
+// a versão muda sozinha quando o arquivo muda. Sem ?v= nada muda (sempre revalida). Fica depois da
+// autenticação acima, então quem não entrou continua sem receber arquivo nenhum.
+router.use((req, res, next) => {
+  if (/^[0-9a-f]{6,64}$/.test(String(req.query.v || '')) && /\.(css|js)$/.test(req.path)) res.locals.assetVersionado = true;
+  next();
+});
+router.use(express.static(html.PUBLIC_DIR, {
+  index: false,
+  setHeaders: (res) => {
+    if (res.locals.assetVersionado) res.setHeader('Cache-Control', 'private, max-age=31536000, immutable');
+  },
+}));
 
 // ─── Auth Routes ──────────────────────────────────────────────
 
@@ -209,6 +236,10 @@ require('./rotas/arquivos')(router, ctx);
 require('./rotas/cofre')(router, ctx);
 require('./rotas/reunioes')(router, ctx);
 
+// A aba Tela (30/10/2026): o navegador do agente dentro do painel (noVNC). O WebSocket não passa
+// por middleware do Express: o 'upgrade' é ligado lá embaixo, em app.listen. Ver lib/tela.js e docs/TELA.md.
+const tela = require('./lib/tela').registrar(router, { env: process.env, base: BASE, quemFez });
+
 // Monta tudo sob o prefixo. BASE vazio → monta em "/", igual a hoje.
 app.use(BASE || '/', router);
 
@@ -242,6 +273,29 @@ app.use((err, req, res, next) => {
 
 // ─── Start ────────────────────────────────────────────────────
 
-app.listen(PORT, HOST, () => {
+const servidor = app.listen(PORT, HOST, () => {
   console.log(`✦ ${CONFIG.agentName} Painel rodando em http://${HOST}:${PORT}${BASE || ''} (config: ${CONFIG._source})`);
+});
+
+// Mesma regra do requireAuth (cookie, proxy do dono, Cloudflare Access), sem chave de API Bearer.
+async function autenticarUpgrade(req) {
+  const r = auth.autenticarUpgrade(req);
+  if (r.ok || !cfAccess.ligado() || r.status === 403) return r;
+  const token = req.headers['cf-access-jwt-assertion']
+    || ((String(req.headers.cookie || '').match(/(?:^|;\s*)CF_Authorization=([^;]+)/) || [])[1]) || '';
+  if (!token) return r;
+  const jwt = await cfAccess.cfVerifyAccessJwt(token);
+  if (!jwt.ok) {
+    cfAccess.cfLogOnce(`deny-ws:${jwt.reason}`, `[painel] Cloudflare Access: JWT recusado no WebSocket da Tela (${jwt.reason}). Caiu na senha do painel.`);
+    return r;
+  }
+  const dif = auth.origemDiferente(req);
+  if (dif) return { ok: false, status: 403, motivo: `Este pedido veio de ${String(dif.origem).slice(0, 80)}, e não do endereço deste painel (${dif.meu}). Abra a tela pelo painel.` };
+  return { ok: true, via: 'cf-access' };
+}
+servidor.on('upgrade', (req, socket, head) => {
+  tela.aoUpgrade(req, socket, head, autenticarUpgrade).catch((err) => {
+    console.error(`[painel] Tela: o WebSocket quebrou de um jeito inesperado (${err && err.message}).`);
+    socket.destroy();
+  });
 });

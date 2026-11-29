@@ -39,22 +39,41 @@ sudo ./install.sh --usuario admin --com-imagem
 O guia completo, com requisitos, etapas e o que muda na máquina, está em [INSTALL.md](INSTALL.md).
 `sudo ./install.sh --ensaio` só lista o que faria, sem mudar nada.
 
+### Instalar numa VPS que já tem nginx (ou outro proxy)
+
+Se o servidor já usa as portas 80 e 443, instale atrás do proxy que você já tem:
+
+```sh
+sudo ./install.sh --usuario maria --dominio painel.minhaempresa.com.br --proxy-existente --faixa-rede 10.91.0.0/16
+```
+
+Nesse modo o instalador não instala o Caddy nem mexe no ufw. O DG Claw Web escuta só em `127.0.0.1:8300`
+(ou na porta de `--porta-painel`) e, no fim, o instalador imprime o trecho pronto para o nginx e as linhas
+para um túnel da Cloudflare. O domínio é obrigatório, e o modo fica guardado para as próximas execuções e
+para `sudo dgclaw atualizar`. Quem já tem podman ou docker no servidor deve usar `--faixa-rede` (sugestão:
+`10.91.0.0/16`) para os agentes não disputarem IPs com outras redes. Os detalhes estão em
+[INSTALL.md](INSTALL.md#instalar-numa-vps-que-já-tem-nginx-ou-outro-proxy).
+
 ## Recursos
 
 - **Admin**: agente de sistema que cria e administra os outros por conversa ([docs/ARQUITETURA.md](docs/ARQUITETURA.md#admin-e-agentes-de-trabalho)).
 - **Container por agente**: casa de arquivos própria e sem acesso aos vizinhos nem ao servidor ([docs/SEGURANCA.md](docs/SEGURANCA.md#isolamento-entre-agentes)).
 - **Cofre por agente**: chaves de serviço que valem só para quem as guardou ([docs/COFRE-POR-API.md](docs/COFRE-POR-API.md)).
 - **Provedores**: Claude Code ou Codex, escolhidos na instalação ([docs/PROVEDORES.md](docs/PROVEDORES.md)).
+- **Manual**: o que o DG Claw faz e como se usa, página por página, aberto pelo painel em ☰ > Manual ([docs/manual/README.md](docs/manual/README.md)).
 - **Mesa de tarefas**: uma tela com o que cada agente faz, o que travou e o que espera por você ([docs/MESA-DE-TAREFAS.md](docs/MESA-DE-TAREFAS.md)).
 - **Memória semântica**: o agente acha o que você disse pelo sentido, mesmo com outras palavras ([docs/MEMORIA-SEMANTICA.md](docs/MEMORIA-SEMANTICA.md)).
 - **Canais**: o chat do painel vem pronto; o WhatsApp é um canal opcional ([docs/CANAL-WHATSAPP.md](docs/CANAL-WHATSAPP.md)).
 - **Modo escondido**: mascara nomes, valores e chaves na tela para mostrar uma conversa sem expor dados ([docs/MODO-ESCONDIDO.md](docs/MODO-ESCONDIDO.md)).
 - **Saúde e modo seguro**: o painel confere se cada agente está respondendo, não só de pé ([docs/SAUDE-E-MODO-SEGURO.md](docs/SAUDE-E-MODO-SEGURO.md)).
 - **Emergência**: roteiro de socorro para quando um agente para ou fica estranho ([docs/EMERGENCIA.md](docs/EMERGENCIA.md)).
+- **Projeto de cliente**: o DG Claw oficial na VPS do cliente, com acesso temporário do suporte por chave SSH ([docs/PROJETO-DE-CLIENTE.md](docs/PROJETO-DE-CLIENTE.md)).
+- **Entrega de cliente**: checklist e smoke test (`/opt/dgclaw/app/scripts/smoke-entrega.sh`) para conferir a VPS antes de entregar ([docs/ENTREGA-CLIENTE.md](docs/ENTREGA-CLIENTE.md)).
 
 ## Como funciona
 
-O navegador chega ao Caddy (portas 80 e 443, HTTPS), que entrega o DG Claw Web em `127.0.0.1`. O Web
+O navegador chega ao Caddy (portas 80 e 443, HTTPS), que entrega o DG Claw Web em `127.0.0.1`. (Com
+`--proxy-existente`, quem faz esse papel é o seu nginx ou túnel.) O Web
 autentica você e encaminha cada mensagem ao **runner** correto, que mantém viva a sessão do Claude Code ou
 do Codex. O runner do Admin roda no servidor; o de cada agente roda dentro do container do agente. As
 respostas voltam pelo mesmo caminho para o chat. A descrição completa está em

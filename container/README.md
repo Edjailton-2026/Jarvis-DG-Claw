@@ -18,17 +18,17 @@ A lista nasceu do levantamento do que os agentes já em produção chamam no dia
 | fonts-liberation, fonts-noto-color-emoji, fontconfig | Imagens, PDFs e capturas de tela saem sem quadradinhos. |
 | gh (repositório oficial, com chave) | Push e pull request. |
 | git, curl, wget, jq, ripgrep, sqlite3, unzip, zip, xz-utils, rsync, file, less, nano, vim-tiny, procps, iproute2, dnsutils, openssh-client, gawk, bc, tini | Ferramentas básicas que os scripts dos agentes e dos alunos assumem. |
-| `/opt/venv` no PATH | Python com Pillow, requests, numpy, pyyaml, openpyxl, pymupdf, playwright (só o pacote) e yt-dlp. O venv evita o bloqueio PEP 668 do Ubuntu: o agente roda `pip install` normal. |
-| yt-dlp pelo pip | É o jeito que recebe atualização; o do apt envelhece rápido. |
+| `/opt/venv` no PATH | Python com Pillow, requests, numpy, pyyaml, openpyxl, pymupdf, playwright (só o pacote) e yt-dlp (com o yt-dlp-ejs, que resolve o desafio de JavaScript do YouTube; os dois com versão e hash fixos, instalados num passo próprio). O venv evita o bloqueio PEP 668 do Ubuntu: o agente roda `pip install` normal. |
+| yt-dlp pelo pip | É o jeito que recebe atualização; o do apt envelhece rápido. Há um link em `/usr/local/bin/yt-dlp`, para o comando funcionar também em serviço que não herda o PATH da imagem, e o arquivo `/etc/yt-dlp.conf` (root:root, 0644) com uma linha só, `--js-runtimes node`. Cookies não ficam em configuração global: o agente os pede na própria chamada. |
 
 Nenhum compilador fica na imagem final: o `node-pty` do runner compila num estágio à parte
 (`runner-build`) e só o resultado é copiado.
 
 ### Versões fixadas
 
-Claude Code 2.1.296, Codex CLI 0.162.1, Bun 1.4.3 (todos por `ARG`, no topo do estágio `base`).
+Claude Code 2.1.296, Codex CLI 0.167.1, Bun 1.4.5 (todos por `ARG`, no topo do estágio `base`).
 Python: Pillow 12.3.0, requests 2.34.2, numpy 2.5.4, pyyaml 6.0.3, openpyxl 3.1.5, pymupdf 1.28.2,
-playwright 1.63.0, yt-dlp 2026.8.19. Node 22 e o gh seguem o repositório oficial no dia do build.
+playwright 1.63.0, yt-dlp 2026.11.23 (yt-dlp-ejs 0.8.0), estes dois com hash fixo. Node 22 e o gh seguem o repositório oficial no dia do build.
 
 ## Como construir
 
@@ -46,13 +46,25 @@ podman build --ignorefile container/ignore \
 Ela tira `.git`, todo `node_modules`, `tests`, `qa`, `lite`, `local`, `panel-redesign` e `*.log` da
 imagem. A pasta `runner/` não pode ser excluída, porque o estágio de build precisa do código dela.
 
-Perfil com navegador (Chromium do Playwright, bibliotecas do sistema e Xvfb), para quem faz captura de
-tela, QA de página ou automação logada:
+Perfil com navegador (Chromium do Playwright para automação headless, mais a **Tela do agente**:
+Xvfb, fluxbox, x11vnc, noVNC e Google Chrome estável de verdade, não headless), para quem faz captura
+de tela, QA de página, automação logada e login de sistemas pelo dono:
 
 ```
 podman build --ignorefile container/ignore --build-arg COM_NAVEGADOR=1 \
   -t localhost/dgclaw-agente:<versao>-navegador -f container/Containerfile .
 ```
+
+O Google Chrome só tem pacote para amd64. Em outra arquitetura o build com `COM_NAVEGADOR=1` **não
+aborta**: instala a Tela e usa o Chromium do Playwright, com janela, no lugar do Chrome (o lançador
+`dgclaw-tela-navegador` escolhe). No fim do build, o perfil confere que `x11vnc`, `websockify` e `Xvfb`
+estão no PATH e que há um navegador (`google-chrome-stable` em amd64, o Chromium do Playwright nas outras
+arquiteturas); se faltar um, a imagem não sai.
+
+**Como ligar numa instalação existente.** O `install.sh` constrói com `COM_NAVEGADOR=1`, então a
+imagem nova já traz a Tela. Um agente criado antes ganha a Tela com `dgclaw agente recriar <slug>` e
+uma primeira senha (pela aba Tela do painel ou por `dgclaw agente tela-senha <slug>`). Os passos
+completos estão em `docs/TELA-DO-AGENTE.md`.
 
 Estágios: `runner-build` (compila o runner), `base` (a máquina inteira, sem o código do DG Claw) e
 `final` (o padrão). `--target base` constrói sem precisar do `runner/`.
@@ -65,7 +77,31 @@ dentro do build. Use `--network=host` no `podman build` nesse caso.
 Perfil padrão (sem navegador): cerca de **2,2 GB** descomprimido em disco (2.214.999.287 bytes na
 medição de 12/10/2026, com um runner de teste no lugar do real). Os maiores blocos são as ferramentas
 npm globais (Claude Code, Codex, Bun, perto de 800 MB) e o ffmpeg com suas bibliotecas. O perfil com
-navegador soma de 500 a 600 MB.
+navegador soma de 500 a 600 MB (Chromium do Playwright) e mais uns 400 MB (Google Chrome, Xvfb, x11vnc,
+noVNC e fontes), perto de 3,1 GB no total. Estimativa pelos pacotes; meça no primeiro build.
+
+### O que o perfil com navegador (`COM_NAVEGADOR=1`) acrescenta
+
+| Item | Por que está aí |
+| --- | --- |
+| Chromium do Playwright (`/opt/playwright`) | Automação headless (captura, QA, scraping de site aberto). |
+| Xvfb, fluxbox | A tela virtual `:1` (1440x900) onde o Chrome abre, com um gerenciador de janelas mínimo. |
+| x11vnc | Entrega a tela por VNC, só em `localhost:5901`, com a senha do arquivo `rfbauth`. |
+| noVNC, websockify | O VNC no navegador, só em `127.0.0.1:6080`. O painel faz o proxy autenticado. |
+| Google Chrome estável (repositório APT oficial, chave conferida) | O Chrome de verdade, com perfil persistente em `/home/agente/.tela-chrome` e CDP em `127.0.0.1:9222`. Site com anti-robô recusa headless. |
+| `DISPLAY=:1` em `/etc/profile.d/agente.sh` | Quem abre janela no shell do agente cai na Tela. |
+
+Unidades da Tela (copiadas nos dois perfis, habilitadas só neste): `dgclaw-tela.service` (Xvfb e
+fluxbox), `dgclaw-tela-vnc.service` (só sobe com `/home/agente/.dgclaw/tela/vnc.senha`),
+`dgclaw-tela-web.service`, `dgclaw-tela-chrome.service` e o par `dgclaw-tela-senha.path` /
+`.service`, que reinicia o VNC quando a senha muda. A arquitetura, a senha e a segurança estão em
+`docs/TELA-DO-AGENTE.md`.
+
+**Memória.** O Chrome pede RAM, e o limite de memória que o `dgclaw agente criar` aplica (a RAM da VPS menos uma reserva para o sistema, em qualquer agente) pode apertar
+com a Tela ligada mais o runner, o painel e o Claude Code. Para um agente com Tela, **3g** é um ponto
+de partida mais seguro. O `criar` não tem opção de memória por agente; vale o cálculo do DG Claw ou `DGCLAW_CONTAINER_MEMORIA`. Para subir
+um agente com Tela agora: `podman update --memory 3g dgclaw-<slug>` depois de criado, e meça o uso real
+(`podman stats`) com um site pesado aberto antes de padronizar.
 
 ## As duas unidades (dentro da imagem, já habilitadas)
 

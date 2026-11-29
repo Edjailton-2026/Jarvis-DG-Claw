@@ -22,6 +22,7 @@ async function cenario(arquivos) {
   for (const [nome, conteudo] of Object.entries(arquivos)) {
     fs.writeFileSync(path.join(home, 'out', nome), conteudo);
     linhas.push(JSON.stringify({ type: 'assistant', timestamp: new Date().toISOString(), message: { content: [{ type: 'tool_use', id: 'u-' + nome, name: 'mcp__dgchat__send_file', input: { chat: 'c_ana', path: `/home/agente/out/${nome}`, caption: nome } }] } }));
+    linhas.push(JSON.stringify({ type: 'user', timestamp: new Date().toISOString(), message: { content: [{ type: 'tool_result', tool_use_id: 'u-' + nome, content: 'enviado' }] } }));
   }
   fs.writeFileSync(path.join(transcripts, '-home-agente', 'sess-ana-00001.jsonl'), linhas.join('\n') + '\n');
   const agentes = [{ slug: 'ana', nome: 'Ana', tipo: 'agente', runner: `http://127.0.0.1:${porta}`, agente_id: 'ana1', chat_id: 'c_ana', avatar: '🌿', cor: '#2f9e5e', provedor: 'claude', modelo: 'sonnet', transcripts_dir: transcripts, home_host: home, home_container: '/home/agente' }];
@@ -127,5 +128,18 @@ test('mídia crua: html e svg saem com o CSP de sandbox e nosniff; png não leva
     }
     const png = await s.t.c.get(`/api/v1/media/${s.id('a.png')}`);
     assert.equal(png.headers['content-security-policy'], undefined);
+  } finally { await s.fechar(); }
+});
+
+test('visual: a peça .dv-cofre chega intacta ao iframe, sem campo de senha e sem rede', async () => {
+  const peca = '<div class="dv-cofre" data-cofre="HOSTINGER_API_TOKEN" data-rotulo="Token" data-ajuda="hPanel"></div>';
+  const s = await cenario({ 'vis-cofre.html': peca });
+  try {
+    const r = await s.t.c.get(`/api/v1/media/${s.id('vis-cofre.html')}/visual`);
+    assert.equal(r.status, 200, r.texto.slice(0, 300));
+    assert.ok(r.texto.trimEnd().endsWith(peca));
+    assert.ok(!/<input[^>]*password/.test(r.texto), 'o campo de senha nunca fica no iframe');
+    assert.equal(r.headers['content-security-policy'], CSP_VISUAL);
+    assert.ok(r.headers['content-security-policy'].includes("connect-src 'none'"));
   } finally { await s.fechar(); }
 });

@@ -20,16 +20,24 @@
   const esc = s => String(s == null ? '' : s)
     .replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
-  /* "1.0.0" ou, sem número de versão, os 7 primeiros caracteres do commit. */
-  function nomeDaVersao(v) {
+  /* Números diferentes: só os números ("1.0.0 → 1.1.0"). Números iguais ou ausentes de um lado: o commit curto
+     (7 caracteres) vai junto ("1.0.0 (abc1234) → 1.0.0 (def5678)"); sem número, só o commit. */
+  function nomeDaVersao(v, comCommit, tam) {
     if (!v || typeof v !== 'object') return '?';
-    if (typeof v.versao === 'string' && v.versao) return v.versao;
-    return typeof v.commit === 'string' ? v.commit.slice(0, 7) : '?';
+    const curto = typeof v.commit === 'string' ? v.commit.slice(0, tam) : '';
+    if (typeof v.versao === 'string' && v.versao) return comCommit && curto ? v.versao + ' (' + curto + ')' : v.versao;
+    return curto || '?';
   }
 
-  /* "v1-ab12cd34ef56 → 1.1.0" */
   function rotuloVersoes(estado) {
-    return nomeDaVersao(estado && estado.instalado) + ' → ' + nomeDaVersao(estado && estado.publicado);
+    const i = estado && estado.instalado, p = estado && estado.publicado;
+    const num = v => v && typeof v.versao === 'string' && v.versao;
+    const comCommit = !(num(i) && num(p) && i.versao !== p.versao);
+    /* 7 caracteres; se os dois commits começam igual, aumenta (até 40) para o rótulo distinguir, nos dois lados. */
+    let tam = 7;
+    const ci = i && typeof i.commit === 'string' ? i.commit : '', cp = p && typeof p.commit === 'string' ? p.commit : '';
+    while (tam < 40 && ci && cp && ci !== cp && ci.slice(0, tam) === cp.slice(0, tam)) tam++;
+    return nomeDaVersao(i, comCommit, tam) + ' → ' + nomeDaVersao(p, comCommit, tam);
   }
 
   function novidadesHtml(lista) {
@@ -39,7 +47,7 @@
   }
 
   function faixaHtml(estado) {
-    return '<div class="af-linha"><span class="af-tit">🆕 Nova versão do DG Claw disponível ' +
+    return '<div class="af-linha"><span class="af-tit">' + dsIcone('sparkle') + ' Nova versão do DG Claw disponível ' +
       `<b>(${esc(rotuloVersoes(estado))})</b></span>` +
       '<span class="af-acoes">' +
       '<button type="button" class="af-btn" data-af="ver" aria-expanded="false" aria-controls="faixaAtualizacaoLista">Ver o que mudou</button>' +
@@ -136,16 +144,18 @@
     document.head.appendChild(s);
   }
 
-  /* Estando no chat do Admin, escreve no campo; senão vai para lá com ?texto= (a conversa preenche e não envia). */
-  function instalar() {
+  /* A tela Segurança reaproveita esta função com o texto do pedido de cada boletim e de cada falha (seguranca.js).
+   Estando no chat do Admin, escreve no campo; senão vai para lá com ?texto= (a conversa preenche e não envia). */
+  function instalar(textoPedido) {
+    const texto = typeof textoPedido === 'string' && textoPedido ? textoPedido : TEXTO_INSTALAR;
     const campo = document.getElementById('entrada');
     if (campo && location.pathname.replace(/\/+$/, '') === CAMINHO_ADMIN) {
-      campo.value = TEXTO_INSTALAR;
+      campo.value = texto;
       campo.dispatchEvent(new Event('input'));
       campo.focus();
       return;
     }
-    location.href = CAMINHO_ADMIN + '?texto=' + encodeURIComponent(TEXTO_INSTALAR);
+    location.href = CAMINHO_ADMIN + '?texto=' + encodeURIComponent(texto);
   }
 
   async function descansar(botao) {
@@ -191,8 +201,10 @@
     document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') atualiza(); });
   }
 
+  // Aviso de versão nova é só do dono.
+  if (raiz.DGPapel && raiz.DGPapel.colaborador) return;
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', inicia);
   else inicia();
 
-  return { esc, nomeDaVersao, rotuloVersoes, novidadesHtml, faixaHtml, PASSO, TEXTO_INSTALAR, CAMINHO_ADMIN, atualiza };
+  return { esc, nomeDaVersao, rotuloVersoes, novidadesHtml, faixaHtml, PASSO, TEXTO_INSTALAR, CAMINHO_ADMIN, atualiza, instalar };
 });

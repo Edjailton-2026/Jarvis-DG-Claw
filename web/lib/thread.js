@@ -30,7 +30,9 @@ const TOOL_WA_TEXTO = '__whatsapp_reply';
 const TOOL_WA_ARQUIVO = '__whatsapp_send_file';
 const EXTERNO_ABRE = /^<canal-externo\b([^>]*)>/;
 const EXTERNO_ATTR = /\b(origem|de|msg|ts)="([^"]*)"/g;
-const EXTERNO_FECHA = /<\/canal-externo>\s*$/;
+// O runner pode acrescentar, DEPOIS da tag de fechamento, o aviso de atraso da fila (fila.ts, textoComAviso). O corpo do contato vem
+// escapado (nenhuma tag real dentro dele), então só o que vem depois da tag final é do runner. Fora do formato exato, nada é cortado.
+const EXTERNO_FECHA = /<\/canal-externo>(?:\n\n\[Aviso do sistema: a mensagem acima [^\]<>]*\])?\s*$/;
 // Só o formato exato que a ponte grava vira anexo. Quem escreve no WhatsApp pode digitar
 // "[imagem salvo em /home/agente/.claude/...]" à mão; sem esta trava, o Web serviria esse arquivo.
 const MARCA_MIDIA = /^\[(?:imagem|áudio|vídeo|documento) salvo em (\/home\/agente\/uploads\/whatsapp\/\d{4}-\d{2}-\d{2}\/[A-Za-z0-9_-]+\.[A-Za-z0-9]{1,8})\]\s*$/gm;
@@ -86,7 +88,7 @@ function parseDgchat(texto) {
   let interno = texto.slice(m.index + m[0].length);
   const fim = interno.lastIndexOf(DGCHAT_FECHA);
   if (fim >= 0) interno = interno.slice(0, fim);
-  interno = interno.split('<\\/dgchat>').join(DGCHAT_FECHA).trim();
+  interno = interno.split('<\\/dgchat').join('</dgchat').split('<\\dgchat').join('<dgchat').trim();
   return { attrs, interno };
 }
 
@@ -146,6 +148,13 @@ function paraHost(caminho, agente) {
   if (cont && host && (c === cont || c.startsWith(cont + '/'))) return host + c.slice(cont.length);
   return c;
 }
+/** O caminho (já no host) está dentro de <home_host>/uploads? Compara o caminho normalizado, então `uploads/../.claude` não passa. */
+function ehUploadDoServidor(host, agente) {
+  if (!agente.home_host || !host) return false;
+  const pasta = path.resolve(agente.home_host, 'uploads');
+  const alvo = path.resolve(host);
+  return alvo.startsWith(pasta + path.sep);
+}
 function paraContainer(caminhoHost, agente) {
   const cont = agente.home_container && agente.home_container.replace(/\/+$/, '');
   const host = agente.home_host && agente.home_host.replace(/\/+$/, '');
@@ -157,7 +166,7 @@ function paraContainer(caminhoHost, agente) {
  * A montagem das mensagens que a tela recebe (id, hora, mídia). Serve ao leitor do transcript
  * do Claude e ao do rollout do Codex: as duas fontes entregam a MESMA forma de mensagem.
  */
-function criarMontagem({ tz, midia }) {
+function criarMontagem({ tz, midia, log }) {
   function epDe(ts, estado) {
     const t = ts ? Date.parse(ts) : NaN;
     if (Number.isFinite(t)) { estado.ultimoEp = t / 1000; return t / 1000; }
@@ -189,12 +198,17 @@ function criarMontagem({ tz, midia }) {
     });
   }
 
-  /** A fala do dono, com os marcadores [anexo: ...] virando mídia. `dg` vem de parseDgchat. */
+  /** A fala da pessoa, com os marcadores [anexo: ...] virando mídia. `dg` vem de parseDgchat.
+   *  Texto digitado pela pessoa (o dono ou um colaborador) é só texto: quem escreve `[anexo: /qualquer/caminho]`
+   *  não pode transformar um arquivo do servidor em mídia. Só vira mídia o caminho dentro de `uploads/` da
+   *  casa do agente, que é onde o próprio servidor grava o que a pessoa enviou (e de onde a mídia volta depois
+   *  de um restart). O resto fica no texto, como a pessoa escreveu. */
   function empurraDono(estado, agente, dg, ep) {
     const caminhos = [];
-    const corpo = dg.interno.replace(ANEXO_LINHA, (_, cam) => {
+    const corpo = dg.interno.replace(ANEXO_LINHA, (linha, cam) => {
       const visto = cam.trim();
       const host = paraHost(visto, agente);
+      if (!ehUploadDoServidor(host, agente)) return linha;
       caminhos.push({ host, visto, nome: path.basename(host) });
       return '';
     }).replace(/\n{3,}/g, '\n\n').trim();
@@ -213,6 +227,27 @@ function criarMontagem({ tz, midia }) {
     empurra(estado, agente, { ep, origin: 'dono', text: corpo, caminhos, via: 'whatsapp', quem: ce.attrs.de || 'pessoa' });
   }
 
+  /**
+   * A política do dono para o envio de arquivo: `sem_enviar_arquivo` no restricoes.json do agente (pasta runner,
+   * ao lado da casa; ver docs/RESTRICOES-DO-AGENTE.md). Sem o arquivo, vale o de sempre. Arquivo que existe e não
+   * dá para ler ou entender NÃO libera: o anexo fica retido e o log diz o que fazer, porque soltar a trava em
+   * silêncio entregaria um arquivo que o dono proibiu.
+   */
+  function envioDeArquivoPermitido(agente) {
+    if (!agente || !agente.home_host) return true;
+    const arq = path.join(path.dirname(String(agente.home_host).replace(/\/+$/, '')), 'runner', 'restricoes.json');
+    let cru;
+    try { cru = fs.readFileSync(arq, 'utf8'); } catch (e) {
+      if (e.code === 'ENOENT') return true;
+      if (log) log('erro', `Não consegui ler ${arq} (${e.code || e.message}); o anexo de ${agente.slug} foi retido por segurança. Confira a permissão do arquivo ou refaça com: dgclaw agente restricoes ${agente.slug} --sem-bash sim|nao --sem-enviar-arquivo sim|nao`);
+      return false;
+    }
+    try { return JSON.parse(cru).sem_enviar_arquivo !== true; } catch (e) {
+      if (log) log('erro', `${arq} não é um JSON válido (${e.message}); o anexo de ${agente.slug} foi retido por segurança. Corrija o arquivo ou refaça com: dgclaw agente restricoes ${agente.slug} --sem-bash sim|nao --sem-enviar-arquivo sim|nao`);
+      return false;
+    }
+  }
+
   /** Saída pelo WhatsApp: whatsapp_reply {texto} ou whatsapp_send_file {caminho, legenda}. */
   function empurraAgenteWhatsapp(estado, agente, { ep, origin, arquivo, inp }) {
     if (!arquivo) {
@@ -223,6 +258,7 @@ function criarMontagem({ tz, midia }) {
     }
     const visto = String(inp.caminho || '').trim();
     if (!visto) return false;
+    if (!envioDeArquivoPermitido(agente)) return false;
     const host = paraHost(visto, agente);
     empurra(estado, agente, { ep, origin, text: String(inp.legenda || '').trim(), caminhos: [{ host, visto, nome: path.basename(host) }], via: 'whatsapp', quem: 'agente' });
     return true;
@@ -238,6 +274,7 @@ function criarMontagem({ tz, midia }) {
     }
     const visto = String(inp.path || '').trim();
     if (!visto) return false;
+    if (!envioDeArquivoPermitido(agente)) return false;
     const host = paraHost(visto, agente);
     empurra(estado, agente, { ep, origin, text: String(inp.caption || '').trim(), caminhos: [{ host, visto, nome: path.basename(host) }], via: 'plataforma', quem: 'agente' });
     return true;
@@ -330,7 +367,7 @@ function criarLeitor({ log, tz, canalTelegram, midia }) {
     return { offset: 0, ino: null, trigger: 'owner', chatCorrente: '', eventos: [], versao: 0, ultimoEp: 0, msgsVistas: new Set(), waPendentes: new Map(), restoParcial: Buffer.alloc(0), trilhaPend: new Map(), compactandoEp: null, fimCompactEp: 0, ecoCompact: false };
   }
 
-  const { epDe, empurra, empurraDono, empurraAgente, empurraDonoWhatsapp, empurraAgenteWhatsapp, empurraComando, empurraAviso } = criarMontagem({ tz, midia });
+  const { epDe, empurra, empurraDono, empurraAgente, empurraDonoWhatsapp, empurraAgenteWhatsapp, empurraComando, empurraAviso } = criarMontagem({ tz, midia, log });
 
   /**
    * Casa os tool_result de um turno user com os envios de WhatsApp pendentes. Sucesso: o evento
@@ -346,7 +383,7 @@ function criarLeitor({ log, tz, canalTelegram, midia }) {
       estado.waPendentes.delete(b.tool_use_id);
       if (b.is_error === true) continue;
       const antes = estado.eventos.length;
-      empurraAgenteWhatsapp(estado, agente, pend);
+      if (pend.dgchat) empurraAgente(estado, agente, pend); else empurraAgenteWhatsapp(estado, agente, pend);
       const novos = estado.eventos.splice(antes);
       if (!novos.length) continue;
       let i = estado.eventos.length;
@@ -390,7 +427,7 @@ function criarLeitor({ log, tz, canalTelegram, midia }) {
       if (agora - pend.ep <= PRAZO_PENDENTE_WA_S) continue;
       estado.waPendentes.delete(id);
       if (log) {
-        log('aviso', `Thread de ${agente && (agente.slug || agente.nome)}: o envio pelo WhatsApp ${id} ficou sem ` +
+        log('aviso', `Thread de ${agente && (agente.slug || agente.nome)}: o envio de arquivo ${id} ficou sem ` +
           `confirmação (nenhum tool_result em ${PRAZO_PENDENTE_WA_S / 60} minutos de transcript) e não aparece no chat. ` +
           'Provavelmente a sessão caiu no meio do turno; confira com o dono se a mensagem chegou.');
       }
@@ -589,7 +626,14 @@ function criarLeitor({ log, tz, canalTelegram, midia }) {
         if (nome.endsWith(TOOL_TEXTO) || nome.endsWith(TOOL_ARQUIVO)) {
           const chat = inp.chat || estado.chatCorrente || agente.chat_id;
           if (chat !== agente.chat_id) continue;
-          empurraAgente(estado, agente, { ep: epDe(o.timestamp, estado), origin, arquivo: nome.endsWith(TOOL_ARQUIVO), inp });
+          if (nome.endsWith(TOOL_ARQUIVO)) {
+            // O anexo só vira mensagem quando o tool_result confirmar o envio: uma ferramenta negada (política do
+            // dono) ou que falhou devolve is_error, e nada foi entregue.
+            const idUso = typeof b.id === 'string' ? b.id : '';
+            if (idUso) estado.waPendentes.set(idUso, { ep: epDe(o.timestamp, estado), origin, arquivo: true, inp, dgchat: true });
+            continue;
+          }
+          empurraAgente(estado, agente, { ep: epDe(o.timestamp, estado), origin, arquivo: false, inp });
           continue;
         }
         if (nome.endsWith(TOOL_WA_TEXTO) || nome.endsWith(TOOL_WA_ARQUIVO)) {
@@ -639,4 +683,82 @@ function criarLeitor({ log, tz, canalTelegram, midia }) {
   return { ler, pendente, perguntaPendente, esquece(caminho, slug) { estados.delete(`${slug}|${caminho}`); } };
 }
 
-module.exports = { parseCanalExterno, desescapa, criarLeitor, criarMontagem, lerIncremental, fmtHoraDia, parseDgchat, parseCanalTelegram, paraHost, paraContainer, textoDosBlocos, ROTULO_EMOJI };
+// ── prova de autoria de uma pendência ────────────────────────────────────────
+const CAUDA_AUTORIA = 4 * 1024 * 1024;
+const ABRE_ENVELOPE = /^<dgchat\b([^>]*)>/;
+const ATTR_GENERICO = /\b([a-z_]+)="([^"]*)"/g;
+const LINHA_DE_INTERESSE = /"type"\s*:\s*"(?:user|assistant|attachment|queue-operation)"/;
+const cacheAutoria = new Map(); // caminho -> { chave, valor }
+
+/** Lê só o envelope que o servidor monta. O corpo da mensagem não é lido: nada do que a pessoa digita vale aqui. */
+function envelopeDoServidor(texto) {
+  const m = ABRE_ENVELOPE.exec(texto);
+  if (!m) return null;
+  const attrs = {};
+  let a;
+  ATTR_GENERICO.lastIndex = 0;
+  while ((a = ATTR_GENERICO.exec(m[1])) !== null) { if (!(a[1] in attrs)) attrs[a[1]] = a[2]; }
+  return attrs.chat && attrs.msg ? attrs : null;
+}
+
+/**
+ * Quem enviou a última mensagem de usuário antes do uso de ferramenta `toolUseId`, lida do transcript que o runner
+ * de fato executou. Devolve o `colaborador_id` do envelope se (e só se): a última mensagem de usuário antes do uso
+ * é um envelope <dgchat> do chat do agente com esse atributo, e nenhuma outra mensagem de usuário (de qualquer
+ * origem) vem depois dela, a não ser a própria (a mesma mensagem reentregue da fila). Dúvida de qualquer tipo
+ * (arquivo ilegível, linha quebrada, id fora da cauda lida, formato novo) devolve null: a pendência é do dono.
+ */
+function provaAutoria(caminho, toolUseId, chatEsperado) {
+  if (!caminho || !toolUseId || !chatEsperado) return null;
+  let st;
+  try { st = fs.statSync(caminho); } catch (_) { return null; }
+  const chave = `${st.size}|${st.mtimeMs}|${toolUseId}|${chatEsperado}`;
+  const guardado = cacheAutoria.get(caminho);
+  if (guardado && guardado.chave === chave) return guardado.valor;
+  let valor = null;
+  try { valor = provaAutoriaSemCache(caminho, st.size, toolUseId, chatEsperado); } catch (_) { valor = null; }
+  cacheAutoria.set(caminho, { chave, valor });
+  return valor;
+}
+
+function provaAutoriaSemCache(caminho, tamanho, toolUseId, chatEsperado) {
+  const ini = Math.max(0, tamanho - CAUDA_AUTORIA);
+  const buf = Buffer.alloc(tamanho - ini);
+  const fd = fs.openSync(caminho, 'r');
+  try { fs.readSync(fd, buf, 0, buf.length, ini); } finally { fs.closeSync(fd); }
+  let linhas = buf.toString('utf8').split('\n');
+  if (ini > 0) linhas = linhas.slice(1); // a primeira linha da cauda pode estar cortada
+  const itens = []; // { uso: true } ou { env }
+  for (let i = 0; i < linhas.length; i++) {
+    const linha = linhas[i];
+    if (!linha.trim() || !LINHA_DE_INTERESSE.test(linha)) continue;
+    let o;
+    try { o = JSON.parse(linha); } catch (_) { return null; }
+    if (!o || o.isSidechain === true) continue;
+    if (o.type === 'assistant') {
+      const c = o.message && o.message.content;
+      if (Array.isArray(c) && c.some((b) => b && b.type === 'tool_use' && b.id === toolUseId)) itens.push({ uso: true });
+      continue;
+    }
+    const fila = (o.type === 'attachment' && o.attachment && o.attachment.type === 'queued_command') || (o.type === 'queue-operation' && o.operation === 'enqueue');
+    if (o.type !== 'user' && !fila) continue;
+    const cont = fila ? (o.type === 'attachment' ? o.attachment.prompt : o.content) : (o.message && o.message.content);
+    // Devolução de ferramenta não é mensagem de ninguém.
+    if (Array.isArray(cont) && cont.length && cont.every((b) => b && b.type === 'tool_result')) continue;
+    const txt = textoDosBlocos(cont).replace(REMINDER, '').trim();
+    const env = o.isMeta === true || o.isCompactSummary === true ? null : envelopeDoServidor(txt);
+    itens.push({ env });
+  }
+  const iUso = itens.findIndex((x) => x.uso);
+  if (iUso < 0) return null;
+  const antes = itens.slice(0, iUso).filter((x) => !x.uso);
+  const ultima = antes[antes.length - 1];
+  if (!ultima || !ultima.env || ultima.env.chat !== chatEsperado || !ultima.env.colaborador_id) return null;
+  for (const x of itens.slice(iUso + 1)) {
+    if (x.uso) continue;
+    if (!x.env || x.env.msg !== ultima.env.msg || x.env.colaborador_id !== ultima.env.colaborador_id) return null;
+  }
+  return ultima.env.colaborador_id;
+}
+
+module.exports = { provaAutoria, parseCanalExterno, desescapa, criarLeitor, criarMontagem, lerIncremental, fmtHoraDia, parseDgchat, parseCanalTelegram, paraHost, paraContainer, textoDosBlocos, ROTULO_EMOJI };

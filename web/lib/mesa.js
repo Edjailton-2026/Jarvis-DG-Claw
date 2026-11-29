@@ -213,6 +213,8 @@ function ordemDaMesa(a, b) {
 function criarMesa(opcoes) {
   const o = opcoes || {};
   const { arquivo, registro, runner } = o;
+  // Anonimização: texto do dono que vai ao agente passa por aqui (lança se não der para filtrar; aí o recado não sai).
+  const filtro = o.filtro || ((_slug, t) => t);
   const log = o.log || H.logPadrao;
   const tz = o.tz || 'UTC';
   const avisarDono = o.avisarDono || null;
@@ -318,9 +320,14 @@ function criarMesa(opcoes) {
       log('aviso', `Não mandei o recado da tarefa #${tarefaId}: o agente ${agente} não está no registro. Peça ao agente que confira a mesa em /mesa.`);
       return 'nao_enviado';
     }
+    try { texto = filtro(ag.slug, texto); } catch (e) {
+      log('erro', `Não mandei o recado [Mesa] da tarefa #${tarefaId} para ${agente}: ${e.message}`);
+      return 'nao_enviado';
+    }
     const p = Promise.resolve()
       .then(() => runner.input(ag, { text: texto, submit: true, injectWhenIdle: true }))
       .then((r) => {
+        if (r && r.ok && r.entregaIncerta) log('aviso', `O recado [Mesa] da tarefa #${tarefaId} para ${agente} tem entrega incerta: ${r.aviso} Confira a conversa antes de reenviar.`);
         if (!r || !r.ok) log('aviso', `O recado [Mesa] da tarefa #${tarefaId} para ${agente} falhou: ${r && r.erro ? String(r.erro).replace(/\.+$/, '') : 'sem resposta do runner'}. A tarefa foi gravada; o agente vê a mudança ao consultar a mesa.`);
       })
       .catch((e) => log('aviso', `O recado [Mesa] da tarefa #${tarefaId} para ${agente} falhou (${e.message}). A tarefa foi gravada; o agente vê a mudança ao consultar a mesa.`))

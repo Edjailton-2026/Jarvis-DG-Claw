@@ -4,9 +4,9 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-const { paraContainer } = require('./thread');
+const { paraContainer, provaAutoria } = require('./thread');
 const { criaInterceptor } = require('./token-telegram');
-const { acharRollout, ehRollout, confinar } = require('./rollout');
+const { acharRollout, ehRollout, confinar, raizesDeRollout } = require('./rollout');
 const { motivoDoRunner } = require('./runner');
 const { criarComandos } = require('./comandos');
 
@@ -33,11 +33,31 @@ const MAX_SESSOES_NA_THREAD = 40;
  * `voz: true` acrescenta voz="1" no fim dos atributos: a resposta vai ser OUVIDA (ver docs/CONVERSA.md).
  * Os leitores pegam from/chat/msg/ts por nome, então o atributo extra passa sem efeito.
  */
-function montarEnvelope({ from, chat, msg, ts, text, voz }) {
-  const atributo = (v) => String(v == null ? '' : v).replace(/[\r\n]+/g, ' ').replace(/["<>]/g, '').trim();
-  // Quem digitasse "</dgchat>" fecharia o envelope no meio: escapa, como se escapa HTML.
-  const corpo = String(text == null ? '' : text).replace(/<\/dgchat>/gi, '<\\/dgchat>');
-  return `<dgchat from="${atributo(from) || 'pessoa'}" chat="${atributo(chat)}" msg="${atributo(msg)}" ts="${atributo(ts)}"${voz === true ? ' voz="1"' : ''}>${corpo}</dgchat>`;
+function montarEnvelope({ from, chat, msg, ts, text, voz, colaboradorId }) {
+  // Tira também os caracteres de controle: um atributo com quebra de linha ou ESC chegaria ao terminal como tecla.
+  const atributo = (v) => String(v == null ? '' : v).replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ').replace(/["<>]/g, '').trim();
+  // Quem digitasse "</dgchat>" (ou "<dgchat ...>") fecharia ou forjaria um envelope no meio: escapa as duas pontas.
+  const corpo = String(text == null ? '' : text).replace(/<\/dgchat/gi, '<\\/dgchat').replace(/<dgchat/gi, '<\\dgchat');
+  const colab = colaboradorId ? ` colaborador_id="${atributo(colaboradorId)}"` : '';
+  return `<dgchat from="${atributo(from) || 'pessoa'}" chat="${atributo(chat)}" msg="${atributo(msg)}" ts="${atributo(ts)}"${voz === true ? ' voz="1"' : ''}${colab}>${corpo}</dgchat>`;
+}
+
+/** Caracteres que o terminal entenderia como tecla: C0 (menos \n e \t, mas com \r e ESC), DEL e C1. */
+const RX_TECLA = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/;
+const NOME_CONTROLE = { 13: 'retorno de carro (Enter)', 27: 'ESC', 127: 'DEL', 21: 'Ctrl+U', 3: 'Ctrl+C', 4: 'Ctrl+D', 0: 'nulo' };
+/**
+ * `rotulo` diz onde está o texto ("O texto", "A legenda", "O nome do arquivo"). O dono tem o \r normalizado
+ * para \n (colagem de Windows); para o colaborador qualquer \r é recusado. Devolve { texto } ou { erro }.
+ */
+function validaControle(valor, rotulo, { normalizarCR } = {}) {
+  let t = String(valor == null ? '' : valor);
+  if (normalizarCR) t = t.replace(/\r\n?/g, '\n');
+  const m = RX_TECLA.exec(t);
+  if (!m) return { texto: t };
+  const cod = m[0].charCodeAt(0);
+  const u = 'U+' + cod.toString(16).toUpperCase().padStart(4, '0');
+  const nome = NOME_CONTROLE[cod] ? ` (${NOME_CONTROLE[cod]})` : '';
+  return { erro: `${rotulo} tem o caractere de controle ${u}${nome} na posição ${m.index + 1}, que o terminal do agente entenderia como tecla apertada. Apague esse caractere (só a quebra de linha e o tab valem) e envie de novo. Nada foi enviado.` };
 }
 
 /**
@@ -98,6 +118,9 @@ function teclasDaResposta(perguntas, respostas) {
   return teclas;
 }
 
+const NOME_ANONIMIZADO = /\/doc-[0-9a-f]{8}\.anon\.[a-z0-9]+\]$/;
+const NOTA_ANONIMIZADO = '[documento anonimizado: os dados pessoais foram trocados por marcadores como [PESSOA_1]. Mantenha os marcadores exatamente como estão.]';
+
 function criarConversa({ config, runner, leitor, leitorRollout, midia, log, agora, gravaToken, alertas, comandos: comandosInjetado }) {
   const comandos = comandosInjetado || criarComandos({ runner, log, agora });
   const alertasVersao = new Map();
@@ -113,6 +136,10 @@ function criarConversa({ config, runner, leitor, leitorRollout, midia, log, agor
   const ultimas = new Map();        // slug -> { ts, valor } (epoch ms da última mensagem, ou null)
   const envios = new Map();         // chave -> { promessa, ts }
   const logUmaVez = new Map();      // chave -> último motivo
+  // Sessão que o runner anunciou e ainda não tem arquivo: slug|sessão -> quando vimos a falta pela primeira vez.
+  const semArquivoDesde = new Map();
+  // O .jsonl do Claude só nasce na primeira troca. Até esse prazo a falta é esperada (info); depois dele, é problema.
+  const TOLERANCIA_SEM_ARQUIVO_MS = 10 * 60 * 1000;
 
   function avisaUmaVez(chave, nivel, msg) {
     if (logUmaVez.get(chave) === msg) return;
@@ -247,8 +274,19 @@ function criarConversa({ config, runner, leitor, leitorRollout, midia, log, agor
         if ((codexHome && rol && rol.erro) || ultimoArquivo.get(agente.slug) || maisRecente(agente)) {
           avisos.push('Não consegui abrir o histórico desta conversa agora. As mensagens novas continuam chegando, e quem cuida do sistema pode ver o motivo no log do Web.');
         }
-        avisaUmaVez(`arq|${agente.slug}`, 'aviso', `Thread de ${agente.nome}: o runner diz que a sessão é ${sid}, mas ${motivo.charAt(0).toLowerCase()}${motivo.slice(1)} Confira transcripts_dir e home_host no registro de agentes.`);
-      } else esquece(`arq|${agente.slug}`);
+        const chaveFalta = `${agente.slug}|${sid}`;
+        if (!semArquivoDesde.has(chaveFalta)) semArquivoDesde.set(chaveFalta, relogio());
+        const esperando = relogio() - semArquivoDesde.get(chaveFalta);
+        const detalhe = `o runner diz que a sessão é ${sid}, mas ${motivo.charAt(0).toLowerCase()}${motivo.slice(1)}`;
+        if (esperando < TOLERANCIA_SEM_ARQUIVO_MS) {
+          avisaUmaVez(`arq|${agente.slug}`, 'info', `Thread de ${agente.nome}: sessão nova, aguardando a primeira troca criar o registro (${detalhe})`);
+        } else {
+          avisaUmaVez(`arq|${agente.slug}`, 'aviso', `Thread de ${agente.nome}: ${detalhe} Já faz ${Math.round(esperando / 60000)} min sem o arquivo aparecer; confira transcripts_dir e home_host no registro de agentes.`);
+        }
+      } else {
+        esquece(`arq|${agente.slug}`);
+        semArquivoDesde.delete(`${agente.slug}|${sid}`);
+      }
     } else if (!r.ok) {
       avisos.push(`O runner não respondeu (${r.erro}). Mostro a última conversa conhecida.`);
     }
@@ -258,8 +296,18 @@ function criarConversa({ config, runner, leitor, leitorRollout, midia, log, agor
     // Última guarda: o arquivo final, com realpath, precisa ficar dentro da raiz (atalho para fora é recusado).
     const eRollout = ehRollout(arquivo);
     {
-      const raiz = eRollout ? agente.home_host : agente.transcripts_dir;
-      const c = raiz ? confinar(arquivo, raiz, eRollout ? 'o registro Codex' : 'o transcript do Claude') : { erro: `Recusei ler ${arquivo}: o registro de ${agente.nome} não tem ${eRollout ? 'home_host' : 'transcripts_dir'} para conferir. Nada foi lido.` };
+      let c;
+      if (eRollout) {
+        const raizes = raizesDeRollout(agente);
+        if (!raizes.length) c = { erro: `Recusei ler ${arquivo}: o registro de ${agente.nome} não tem home_host para conferir. Nada foi lido.` };
+        else {
+          const tent = raizes.map((r) => confinar(arquivo, r, 'o registro Codex'));
+          c = tent.find((t) => !t.erro) || tent[0];
+        }
+      } else {
+        const raiz = agente.transcripts_dir;
+        c = raiz ? confinar(arquivo, raiz, 'o transcript do Claude') : { erro: `Recusei ler ${arquivo}: o registro de ${agente.nome} não tem transcripts_dir para conferir. Nada foi lido.` };
+      }
       if (c.erro) {
         avisos.push(c.erro);
         avisaUmaVez(`conf|${agente.slug}`, 'aviso', `Thread de ${agente.nome}: ${c.erro}`);
@@ -323,6 +371,21 @@ function criarConversa({ config, runner, leitor, leitorRollout, midia, log, agor
     }
   }
 
+  /**
+   * O colaborador_id de quem mandou a mensagem que o runner executou antes da pendência `id` (permissão ou pergunta),
+   * ou null se isso não puder ser provado pela transcrição da sessão. Codex não tem o mesmo registro: sempre null.
+   */
+  async function autoriaDaPendencia(agente, id) {
+    try {
+      const t = await thread(agente);
+      if (!t.arquivo || ehRollout(t.arquivo)) return null;
+      return provaAutoria(t.arquivo, id, agente.chat_id);
+    } catch (e) {
+      log('aviso', `Autoria da pendência de ${agente.nome}: não consegui ler a transcrição (${e.message}); a pendência fica só com o dono.`);
+      return null;
+    }
+  }
+
   /** A pergunta de escolha (AskUserQuestion) esperando resposta: { id, perguntas } ou null (Codex não tem). */
   async function perguntaDe(agente) {
     try {
@@ -380,34 +443,57 @@ function criarConversa({ config, runner, leitor, leitorRollout, midia, log, agor
     const desde = ant && ant.chave === chave ? ant.desde : iso(agoraMs);
     atividadeAnterior.set(agente.slug, { chave, desde });
     est.desde = est.estado === 'ocioso' ? null : desde;
+    // Só quando o runner informa a fila (runner antigo não informa): a tela usa isto para manter o aviso "na fila".
+    if (r.ok && Array.isArray(r.estado.naFila)) {
+      const parcial = typeof r.estado.naFilaTotal === 'number' && r.estado.naFilaTotal > r.estado.naFila.length;
+      est.na_fila = filaParaTela(agente.slug, r.estado.naFila, parcial);
+      // fila maior que a lista devolvida: a tela não pode tratar ausência como "já saiu"
+      if (parcial) est.na_fila_parcial = true;
+    }
     return est;
   }
 
-  // ── rótulo do provedor (cache de 60 s, 1,5 s de espera, reserva do registro) ─
+  // ── rótulo do provedor (cache de 60 s que atualiza por trás depois de vencido, 1,5 s de espera na 1ª vez, reserva do registro) ─
   function reservaDoRotulo(agente) {
     return [agente.provedor, agente.modelo].filter(Boolean).join(', ');
   }
+  // Uma consulta por agente de cada vez: quem chega com ela em andamento recebe a mesma promessa.
+  // Não rejeita nunca: falha vira a reserva do registro e um aviso no log.
+  const rotulosEmAndamento = new Map(); // slug -> promessa que resolve com o rótulo (e grava o cache)
+  function buscaRotulo(agente) {
+    const em = rotulosEmAndamento.get(agente.slug);
+    if (em) return em;
+    const promessa = (async () => {
+      const espera = new Promise((resolve) => { setTimeout(() => resolve({ ok: false, erro: 'demorou mais de 1,5 s' }), 1500).unref(); });
+      let r;
+      try {
+        r = await Promise.race([runner.provedor(agente, 1500), espera]);
+      } catch (e) {
+        r = { ok: false, erro: e.message };
+      }
+      let valor;
+      if (r.ok && typeof r.dados.rotulo === 'string' && r.dados.rotulo.trim()) {
+        valor = r.dados.rotulo.trim();
+        esquece(`rotulo|${agente.slug}`);
+      } else {
+        valor = reservaDoRotulo(agente);
+        const motivo = r.ok ? 'a resposta não trouxe o campo "rotulo"' : r.erro;
+        avisaUmaVez(`rotulo|${agente.slug}`, 'aviso', `Rótulo do provedor de ${agente.nome}: ${motivo}. Uso a reserva do registro de agentes ("${valor}").`);
+      }
+      rotulos.set(agente.slug, { ts: relogio(), valor });
+      return valor;
+    })();
+    const limpa = () => { if (rotulosEmAndamento.get(agente.slug) === promessa) rotulosEmAndamento.delete(agente.slug); };
+    promessa.then(limpa, limpa);
+    rotulosEmAndamento.set(agente.slug, promessa);
+    return promessa;
+  }
+  // Cache vencido não faz ninguém esperar: devolve o valor antigo e atualiza por trás.
   async function rotuloProvedor(agente) {
     const c = rotulos.get(agente.slug);
     if (c && relogio() - c.ts < TTL_ROTULO_MS) return c.valor;
-    const espera = new Promise((resolve) => { setTimeout(() => resolve({ ok: false, erro: 'demorou mais de 1,5 s' }), 1500).unref(); });
-    let r;
-    try {
-      r = await Promise.race([runner.provedor(agente, 1500), espera]);
-    } catch (e) {
-      r = { ok: false, erro: e.message };
-    }
-    let valor;
-    if (r.ok && typeof r.dados.rotulo === 'string' && r.dados.rotulo.trim()) {
-      valor = r.dados.rotulo.trim();
-      esquece(`rotulo|${agente.slug}`);
-    } else {
-      valor = reservaDoRotulo(agente);
-      const motivo = r.ok ? 'a resposta não trouxe o campo "rotulo"' : r.erro;
-      avisaUmaVez(`rotulo|${agente.slug}`, 'aviso', `Rótulo do provedor de ${agente.nome}: ${motivo}. Uso a reserva do registro de agentes ("${valor}").`);
-    }
-    rotulos.set(agente.slug, { ts: relogio(), valor });
-    return valor;
+    const voo = buscaRotulo(agente);
+    return c ? c.valor : voo;
   }
 
   // ── thread compartilhada: quem pede enquanto outra leitura roda recebe a mesma promessa ─
@@ -449,6 +535,9 @@ function criarConversa({ config, runner, leitor, leitorRollout, midia, log, agor
   async function ultimaMensagemTs(agente) {
     const c = ultimas.get(agente.slug);
     if (c && relogio() - c.ts < TTL_ROTULO_MS) return c.valor;
+    // Vencido: devolve o valor antigo e atualiza por trás (leUltimaMensagem já avisa no log se falhar
+    // e, nesse caso, o valor antigo continua valendo até a próxima tentativa).
+    if (c) { leUltimaMensagem(agente); return c.valor; }
     let espera;
     const limite = new Promise((resolve) => { espera = setTimeout(() => resolve(null), 1500); espera.unref(); });
     const r = await Promise.race([leUltimaMensagem(agente), limite]);
@@ -457,9 +546,10 @@ function criarConversa({ config, runner, leitor, leitorRollout, midia, log, agor
   }
 
   // ── idempotência por cliente_id (em memória, com validade) ───────────────
-  async function umaVez(agente, rota, clienteId, faz) {
+  async function umaVez(agente, rota, clienteId, faz, quem) {
     if (!clienteId) return faz();
-    const chave = `${agente.slug}|${rota}|${clienteId}`;
+    // Quem enviou entra na chave: o cliente_id de um não devolve nem tira o envio de outro.
+    const chave = `${agente.slug}|${rota}|${quem || 'dono'}|${clienteId}`;
     const t = relogio();
     for (const [k, e] of envios) if (e.pronto && t - e.ts > TTL_ENVIO_MS) envios.delete(k);
     while (envios.size > MAX_ENVIOS) envios.delete(envios.keys().next().value);
@@ -495,14 +585,52 @@ function criarConversa({ config, runner, leitor, leitorRollout, midia, log, agor
 
   // ── enviar ───────────────────────────────────────────────────────────────
   let sequencia = 0;
+  // O texto das mensagens que entraram na fila do runner (slug -> msg -> { texto }; só falas do dono). O runner só diz
+  // QUAIS mensagens ainda esperam (id e hora, sem texto); o texto fica aqui, para a tela do dono mostrar o balão
+  // "na fila" de novo depois de recarregar. Memória apenas: some quando a mensagem sai da fila ou o Web reinicia.
+  const textosNaFila = new Map();
+  const MAX_NA_FILA = 50;
+  function guardaTextoNaFila(slug, msg, texto, colaboradorId) {
+    if (colaboradorId) return;   // fala de colaborador não volta para a tela do dono nem de outro colaborador
+    let m = textosNaFila.get(slug);
+    if (!m) { m = new Map(); textosNaFila.set(slug, m); }
+    m.set(msg, { texto, em: relogio() });
+    while (m.size > MAX_NA_FILA) m.delete(m.keys().next().value);
+  }
+  /** A fila do runner no formato da tela: [{ msg, em (ms), texto? }]. O texto só vai se este Web o guardou. */
+  function filaParaTela(slug, naFilaRunner, parcial) {
+    if (!Array.isArray(naFilaRunner)) return undefined;
+    const guardados = textosNaFila.get(slug);
+    // Defesa contra runner que devolve lista enorme ou repetida: só ids válidos, sem repetir, no máximo MAX_NA_FILA.
+    const vistos = new Set();
+    const validos = [];
+    for (const x of naFilaRunner) {
+      if (!x || typeof x.em !== 'number' || !Number.isFinite(x.em)) continue;
+      const id = typeof x.msg === 'string' && x.msg.length <= 80 ? x.msg : null;
+      if (id) { if (vistos.has(id)) continue; vistos.add(id); }
+      validos.push({ msg: id, em: x.em });
+      if (validos.length >= MAX_NA_FILA) break;
+    }
+    // Só esquece o texto de quem sumiu da lista E já tem mais que o cache do estado (TTL_RUNNER_MS) de vida:
+    // um retrato do runner anterior ao envio não pode apagar uma mensagem que ainda espera. Lista parcial (fila
+    // maior que o corte): ausência não prova que saiu, então nada é esquecido.
+    if (guardados && !parcial) for (const [k, g] of Array.from(guardados.entries())) if (!vistos.has(k) && relogio() - g.em > TTL_RUNNER_MS + 3000) guardados.delete(k);
+    return validos.map((x) => {
+      const g = x.msg && guardados ? guardados.get(x.msg) : null;
+      const item = { msg: x.msg || null, em: x.em };
+      if (g) item.texto = g.texto;
+      return item;
+    });
+  }
   const erro = (status, motivo, extra) => ({ status, corpo: Object.assign({ ok: false, erro: motivo }, extra || {}) });
 
   /** Entrega o texto (já com marcadores de anexo) ao agente. Devolve { status, corpo }. */
-  async function entregar(agente, textoFinal, { cru, voz }) {
+  async function entregar(agente, textoFinal, { cru, voz, from, colaboradorId }) {
     sequencia += 1;
+    const msgId = cru ? null : `w${relogio().toString(36)}${sequencia}`;
     const payload = cru
       ? textoFinal
-      : montarEnvelope({ from: 'pessoa', chat: agente.chat_id, msg: `w${relogio().toString(36)}${sequencia}`, ts: new Date(relogio()).toISOString(), text: textoFinal, voz });
+      : montarEnvelope({ from: from || 'pessoa', chat: agente.chat_id, msg: msgId, ts: new Date(relogio()).toISOString(), text: textoFinal, voz, colaboradorId });
     const epEnviado = relogio() / 1000 - 2;
     // O runner responde 202 "enfileirado" sempre; quem sabe se vai esperar é o estado de AGORA (sem o cache de 2 s).
     const antes = await runner.estado(agente);
@@ -514,7 +642,7 @@ function criarConversa({ config, runner, leitor, leitorRollout, midia, log, agor
     }
     const motivoFila = antes.ok && antes.estado.status === 'waiting_input' ? (antes.estado.motivo === 'pergunta' ? 'pergunta' : 'permissao')
       : antes.ok && antes.estado.status === 'working' ? 'resposta' : null;
-    const r = await runner.input(agente, { text: payload, submit: true, injectWhenIdle: true });
+    const r = await runner.input(agente, { text: payload, submit: true, injectWhenIdle: true, ...(motivoFila ? { esperou: true } : {}) });
     if (!r.ok) {
       log('erro', `Envio para ${agente.slug} não entregue (${cru ? 'comando cru' : `${textoFinal.length} caracteres`}): ${r.erro}`);
       // O código do runner (LOGIN_EXPIRADO) segue até a tela, que abre o pop-up de reconectar em vez de só dar erro.
@@ -522,7 +650,19 @@ function criarConversa({ config, runner, leitor, leitorRollout, midia, log, agor
     }
     log('info', `Mensagem entregue a ${agente.slug} (${cru ? 'comando cru' : `${textoFinal.length} caracteres`}).`);
     const corpo = { ok: true, ep_enviado: epEnviado, agente: agente.slug };
-    if (motivoFila) corpo.fila = { motivo: motivoFila };
+    if (r.entregaIncerta) {
+      log('aviso', `Entrega incerta para ${agente.slug}: ${r.aviso}`);
+      corpo.entrega_incerta = true;
+      corpo.aviso = `${r.aviso} Confira a conversa antes de reenviar.`;
+    }
+    // O texto é guardado sempre (não só quando o painel viu o agente ocupado): outro aparelho pode ter enviado
+    // com o agente ocioso, e a mensagem mesmo assim ficar atrás de outra no runner.
+    if (msgId) guardaTextoNaFila(agente.slug, msgId, textoFinal, colaboradorId);
+    if (msgId) corpo.msg = msgId;   // a tela usa o id para casar a resposta HTTP com a lista da fila, em qualquer ordem
+    if (motivoFila) {
+      corpo.fila = { motivo: motivoFila };
+      if (msgId) corpo.fila.msg = msgId;
+    }
     return { status: 200, corpo };
   }
 
@@ -565,6 +705,10 @@ function criarConversa({ config, runner, leitor, leitorRollout, midia, log, agor
       if (r.status === 409 && r.corpo && r.corpo.code === 'PERGUNTA_JA_RESPONDIDA') {
         return erro(409, `A resposta desta pergunta de ${agente.nome} já foi enviada (por esta ou outra aba). Nada foi digitado agora.`,
           { howToFix: 'Atualize a conversa. Se o terminal ficou no meio da resposta, termine pela aba Sessões.', codigo: 'PERGUNTA_JA_RESPONDIDA' });
+      }
+      if (r.status === 429 && r.corpo && r.corpo.code === 'MUITO_RAPIDO') {
+        const espere = typeof r.corpo.espereS === 'number' ? r.corpo.espereS : null;
+        return erro(429, `Espere${espere !== null ? ` ${espere} s` : ' um pouco'} para negar de novo: dois Esc seguidos travam a sessão. A decisão não foi enviada.`, { codigo: 'MUITO_RAPIDO', espere_s: espere });
       }
       return erro(r.status === 409 ? 409 : 502, `O runner de ${agente.nome} não aplicou a decisão: ${motivo}`);
     }
@@ -632,6 +776,10 @@ function criarConversa({ config, runner, leitor, leitorRollout, midia, log, agor
         return erro(409, `A pergunta de ${agente.nome} já recebeu teclas pelo terminal desde que abriu; a resposta pelo chat poderia cair na etapa errada. Nada foi enviado.`,
           { howToFix: 'Termine a resposta pelo terminal, na aba Sessões.', codigo: 'PERGUNTA_JA_MEXIDA' });
       }
+      if (r.status === 429 && r.corpo && r.corpo.code === 'MUITO_RAPIDO') {
+        const espere = typeof r.corpo.espereS === 'number' ? r.corpo.espereS : null;
+        return erro(429, `Espere${espere !== null ? ` ${espere} s` : ' um pouco'} para cancelar a pergunta. ${motivo}`, { codigo: 'MUITO_RAPIDO', espere_s: espere });
+      }
       return erro(r.status === 409 ? 409 : 502, `O runner de ${agente.nome} não aplicou a resposta: ${motivo}`);
     }
     const tamanhoTexto = c.cancelar === true ? 0 : c.respostas.reduce((t, r) => t + (typeof r.texto === 'string' ? r.texto.length : 0), 0);
@@ -668,8 +816,88 @@ function criarConversa({ config, runner, leitor, leitorRollout, midia, log, agor
     return { status: 202, corpo: { ok: true, agente: agente.slug, sessao: dados.sessao || null, modo: dados.modo || null } };
   }
 
-  async function enviar(agente, req) {
-    const texto = typeof req.text === 'string' ? req.text.trim() : '';
+  /** Texto vindo do runner que entra no log: sem caracteres de controle nem quebra de linha, e curto. */
+  const STATUS_CONHECIDOS = new Set(['spawning', 'working', 'waiting_input', 'idle', 'completed', 'errored', 'stopped', 'resumable']);
+
+  /**
+   * O botão Parar: pede ao runner um Esc na sessão do agente (o mesmo que apertar Esc no terminal). Sem corpo:
+   * nada do pedido chega ao terminal. `quem` é a identidade de quem apertou, só para o registro.
+   * Devolve { status, corpo } com motivo e o que fazer em toda falha.
+   */
+  async function parar(agente, quem) {
+    // Nada do texto do cliente HTTP (r.erro, que pode trazer a URL do runner) entra no log nem na resposta.
+    const incerto = (porque) => {
+      log('erro', `Parar ${agente.slug} (por ${quem}): não sei se o pedido chegou (${porque}).`);
+      return erro(504, `Não sei se o pedido de parar chegou ao runner de ${agente.nome} (${porque}). Olhe a conversa antes de apertar de novo: dois Esc seguidos podem travar a sessão.`, { codigo: 'INCERTO' });
+    };
+    const r = await runner.pedir(agente, 'POST', `/api/agents/${encodeURIComponent(agente.agente_id)}/interromper`, null, 10000, { maxBytes: 16 * 1024, prazoMs: 10000 });
+    if (r.erro) {
+      if (!r.antesDoEnvio) return incerto('a conexão caiu, a resposta foi cortada ou passou do prazo');
+      log('erro', `Parar ${agente.slug} (por ${quem}): não consegui falar com o runner; o pedido não foi enviado.`);
+      return erro(503, `Não consegui falar com o runner de ${agente.nome}. O pedido de parar não foi enviado. Tente de novo.`, { codigo: 'RUNNER_FORA' });
+    }
+    const c = r.corpo && typeof r.corpo === 'object' ? r.corpo : {};
+    // Diagnóstico só com o formato conhecido do runner: corpo JSON success:false e code de lista fechada. Tudo o mais
+    // (404 sem corpo, 500 com code, HTML de proxy) deixa em aberto se o Esc foi escrito: entrega incerta.
+    if (r.status === 404 && c.success === false && c.code === 'AGENTE_DE_OUTRO_RUNNER') {
+      const msg = `O runner registrado para ${agente.nome} não serve este agente. Confira o registro do agente: peça ao Admin para reparar o agente.`;
+      log('erro', `Parar ${agente.slug} (por ${quem}): o runner respondeu AGENTE_DE_OUTRO_RUNNER.`);
+      return erro(502, msg, { codigo: 'AGENTE_DE_OUTRO_RUNNER' });
+    }
+    if (r.status === 404 && c.success === false && c.code === 'ROTA_INEXISTENTE') {
+      const msg = `O runner de ${agente.nome} é de uma versão antiga e não tem a rota de parar (POST /api/agents/${agente.agente_id}/interromper). Atualize o agente pelo Admin.`;
+      log('erro', `Parar ${agente.slug} (por ${quem}): ${msg}`);
+      return erro(501, msg, { codigo: 'RUNNER_ANTIGO' });
+    }
+    if (!r.ok) {
+      // Nada de texto livre do runner (error, howToFix) no log nem na resposta: só o status HTTP e um `code` de lista fechada.
+      const CONHECIDOS = ['NO_PTY', 'ESPERANDO_DECISAO', 'NAO_TRABALHANDO', 'COMPACTANDO', 'MUITO_RAPIDO', 'RESPOSTA_EM_ANDAMENTO'];
+      const code = typeof c.code === 'string' && CONHECIDOS.includes(c.code) ? c.code : null;
+      const codeLog = code || 'código desconhecido';
+      // Só vale como recusa antes da escrita um corpo success:false com code conhecido; qualquer outra coisa (5xx, HTML de
+      // proxy, code estranho) deixa em aberto se o Esc foi escrito.
+      if (c.success !== false || !code) return incerto(`HTTP ${r.status}, ${codeLog}`);
+      log('aviso', `Parar ${agente.slug} (por ${quem}) recusado pelo runner (HTTP ${r.status}, ${codeLog}).`);
+      if (r.status === 409 && code === 'NO_PTY') {
+        return erro(409, `${agente.nome} não tem sessão aberta agora, então não há o que parar.`, { codigo: 'NO_PTY' });
+      }
+      if (r.status === 409 && code === 'NAO_TRABALHANDO') {
+        return erro(409, `${agente.nome} não está trabalhando agora, então não mandei nada.`, { codigo: 'NAO_TRABALHANDO' });
+      }
+      if (r.status === 409 && code === 'ESPERANDO_DECISAO') {
+        return erro(409, `${agente.nome} está esperando uma decisão sua. Responda no cartão da permissão ou da pergunta; o Parar não vale nesse momento.`, { codigo: 'ESPERANDO_DECISAO' });
+      }
+      if (r.status === 409 && code === 'COMPACTANDO') {
+        return erro(409, `${agente.nome} está compactando a conversa. Espere terminar e aperte Parar de novo.`, { codigo: 'COMPACTANDO' });
+      }
+      if (r.status === 409 && code === 'RESPOSTA_EM_ANDAMENTO') {
+        return erro(409, `${agente.nome} está recebendo a resposta de uma pergunta. Espere alguns segundos e tente de novo.`, { codigo: 'RESPOSTA_EM_ANDAMENTO' });
+      }
+      if (r.status === 429 && code === 'MUITO_RAPIDO') {
+        const espere = typeof c.espereS === 'number' && Number.isFinite(c.espereS) && c.espereS >= 0 && c.espereS <= 10 ? c.espereS : null;
+        return erro(429, `Espere${espere !== null ? ` ${espere} s` : ' um pouco'} para apertar Parar de novo: dois Esc seguidos travam a sessão.`, { codigo: 'MUITO_RAPIDO', espere_s: espere });
+      }
+      return incerto(`HTTP ${r.status}, ${codeLog} fora do status esperado`);
+    }
+    // Só vale como entregue um 200 com success:true e data.enviado:true; qualquer outro 2xx é entrega incerta.
+    const d = c.data && typeof c.data === 'object' ? c.data : null;
+    if (r.status !== 200 || c.success !== true || !d || d.enviado !== true) {
+      return incerto(`o runner respondeu HTTP ${r.status} sem confirmar o envio`);
+    }
+    // O horário e o estado são medidos/validados aqui: nada que o runner mande entra no log sem passar por este filtro.
+    const enviadoEm = new Date().toISOString();
+    const statusAntes = STATUS_CONHECIDOS.has(d.statusAntes) ? d.statusAntes : '?';
+    log('info', `Parar ${agente.slug}: Esc enviado por ${quem} em ${enviadoEm} (estado antes: ${statusAntes}).`);
+    const mensagem = `Mandei um Esc para ${agente.nome} (o mesmo que apertar Esc no terminal). Se ele estava no meio de um turno, o turno costuma parar em instantes; um comando que estava rodando pode continuar executando (no Codex, até o que estava em primeiro plano). Confira antes de mexer nos mesmos arquivos.`;
+    return { status: 200, corpo: { ok: true, agente: agente.slug, enviado_em: enviadoEm, trabalhando: true, mensagem } };
+  }
+
+  /** `ator` (opcional) é quem fala: { from } para o envelope e { colaborador:true } para travar o que é do dono. */
+  async function enviar(agente, req, ator) {
+    const ehColab = !!(ator && ator.colaborador);
+    const limpo = validaControle(typeof req.text === 'string' ? req.text.trim() : '', 'O texto', { normalizarCR: !ehColab });
+    if (limpo.erro) return erro(400, limpo.erro, { codigo: 'CONTROLE_NO_TEXTO' });
+    const texto = limpo.texto;
     const ids = req.anexos == null ? [] : req.anexos;
     if (!Array.isArray(ids) || !ids.every((i) => typeof i === 'string' && i)) {
       return erro(400, `"anexos" precisa ser a lista dos ids devolvidos por /upload com enviar=0 (anexo.id). Recebi: ${JSON.stringify(ids).slice(0, 200)}.`);
@@ -679,6 +907,7 @@ function criarConversa({ config, runner, leitor, leitorRollout, midia, log, agor
     if (!texto && !ids.length) return erro(400, 'Mande o texto em "text" (ou os ids dos arquivos em "anexos"). Recebi vazio.');
     // Token do BotFather colado sozinho: vai para o .env do agente e nunca para o runner.
     if (!ids.length && tokenTelegram.ehToken(texto)) {
+      if (ehColab) return erro(403, 'Guardar o token de um bot do Telegram muda a configuração do agente, e isso é só do dono do DG Claw. Peça a ele. Nada foi enviado.', { codigo: 'SO_DO_DONO' });
       const g = await tokenTelegram.guardar(agente, texto);
       if (g.erro) {
         log('aviso', `Token do Telegram colado na conversa de ${agente.slug} não foi guardado: ${g.erro.corpo.erro}`);
@@ -700,23 +929,30 @@ function criarConversa({ config, runner, leitor, leitorRollout, midia, log, agor
       return erro(404, `Não achei o anexo ${faltam.join(', ')} entre os arquivos de ${agente.nome}. Suba o arquivo de novo em /upload (enviar=0) e use o anexo.id que voltar. Nada foi enviado.`, { anexos_faltando: faltam });
     }
     // Mensagem que começa com "/": comando de barra (ver comandos.js). Anexos desligam; "//" escapa.
+    // Colaborador não manda comando de barra: o texto dele, mesmo começando com "/", segue sempre dentro do
+    // envelope com o `from` dele. Comando cru chegaria ao agente sem dizer quem mandou.
+    if (ehColab) {
+      return entregar(agente, [texto, ...marcadores].filter(Boolean).join('\n'), { cru: false, voz: req.voz === true, from: ator.from, colaboradorId: ator.colaborador_id });
+    }
     const d = await comandos.decidir(agente, texto, { temAnexos: ids.length > 0 });
     if (d.erro) {
       log('aviso', `Comando recusado para ${agente.slug} (${d.erro.codigo}): ${String(texto).slice(0, 80)}`);
       const { status, ...corpo } = d.erro;
       return erro(status, corpo.erro, { codigo: corpo.codigo, ...omite(corpo, ['erro', 'codigo']) });
     }
-    if (d.tipo === 'comando') return entregaComando(agente, d);
+    if (d.tipo === 'comando') return entregaComando(agente, d, ator);
     const base = d.texto !== undefined ? d.texto : texto;
     // Só `voz: true` conta (a tela manda quando o modo de ouvir está ligado); outro valor é sem a tag.
-    return entregar(agente, [base, ...marcadores].filter(Boolean).join('\n'), { cru: false, voz: req.voz === true });
+    // Anexo que passou pela anonimização (doc-<id>.anon.<ext>): o agente é avisado na própria mensagem.
+    const nota = marcadores.some((m) => NOME_ANONIMIZADO.test(m)) ? [NOTA_ANONIMIZADO] : [];
+    return entregar(agente, [base, ...marcadores, ...nota].filter(Boolean).join('\n'), { cru: false, voz: req.voz === true, from: ator && ator.from });
   }
 
   const omite = (o, chaves) => Object.fromEntries(Object.entries(o).filter(([k]) => !chaves.includes(k)));
 
   /** Entrega uma decisão do tipo 'comando' e anexa o objeto `comando` ao corpo 200. */
-  async function entregaComando(agente, d) {
-    const r = await entregar(agente, d.textoParaRunner, { cru: d.entregue_como === 'cru' });
+  async function entregaComando(agente, d, ator) {
+    const r = await entregar(agente, d.textoParaRunner, { cru: d.entregue_como === 'cru', from: ator && ator.from });
     if (r.status >= 300) return r;
     const comando = Object.assign({}, d.comando, { entregue_como: d.entregue_como });
     return { status: r.status, corpo: Object.assign({}, r.corpo, { comando }) };
@@ -726,7 +962,7 @@ function criarConversa({ config, runner, leitor, leitorRollout, midia, log, agor
    * POST /comando: { comando, argumentos } ou { text }. Mesmo caminho do /send, mas aqui tudo que não for
    * comando é erro (o /send, ao contrário, segue como texto).
    */
-  async function comando(agente, req) {
+  async function comando(agente, req, ator) {
     const b = req || {};
     let texto;
     if (typeof b.comando === 'string' && b.comando.trim()) {
@@ -740,6 +976,9 @@ function criarConversa({ config, runner, leitor, leitorRollout, midia, log, agor
     } else {
       return erro(400, 'Mande o comando em "comando" (ex.: "/compact") ou o texto inteiro em "text" (ex.: "/compact foque nas decisões"). Recebi vazio. Nada foi enviado.', { codigo: 'COMANDO_MALFORMADO' });
     }
+    const limpoCmd = validaControle(texto, 'O comando', { normalizarCR: !(ator && ator.colaborador) });
+    if (limpoCmd.erro) return erro(400, limpoCmd.erro, { codigo: 'CONTROLE_NO_TEXTO' });
+    texto = limpoCmd.texto;
     if (texto.length > config.maxTexto) return erro(413, `O comando tem ${texto.length} caracteres e o limite é ${config.maxTexto}. Encurte os argumentos.`);
     const d = await comandos.decidir(agente, texto, { temAnexos: false });
     if (d.erro) {
@@ -749,11 +988,11 @@ function criarConversa({ config, runner, leitor, leitorRollout, midia, log, agor
     if (d.tipo !== 'comando') {
       return erro(400, `"${texto.slice(0, 80)}" não é um comando: o comando começa com uma barra e o nome vai colado nela, sem espaço (ex.: "/compact"). Para mandar texto comum ao agente, use o /send. Nada foi enviado.`, { codigo: 'COMANDO_MALFORMADO' });
     }
-    return entregaComando(agente, d);
+    return entregaComando(agente, d, ator);
   }
 
   return {
-    montarEnvelope, estado, thread, threadCompartilhada, atividade, rotuloProvedor, ultimaMensagemTs, umaVez, enviar, comando, comandos, entregar, permissao, responderPergunta, reiniciar,
+    montarEnvelope, validaControle, autoriaDaPendencia, estado, thread, threadCompartilhada, atividade, rotuloProvedor, ultimaMensagemTs, umaVez, enviar, comando, comandos, entregar, permissao, responderPergunta, reiniciar, parar,
     RX_CLIENTE_ID,
   };
 }

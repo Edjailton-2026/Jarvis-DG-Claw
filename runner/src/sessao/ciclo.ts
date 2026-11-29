@@ -6,10 +6,18 @@ import { log } from "../logger.js";
 import { MascaraDeFluxo } from "../mascara.js";
 import { type CtxMotor, ErroDeMotor, redigirArgs } from "../provedores/motor.js";
 import { motorDe } from "../provedores/motores.js";
+import { conferirContaComRestricoes } from "../restricoes-conta.js";
+import xtermHeadless from "@xterm/headless";
 import { montarCtx } from "./configuracao.js";
 import { RESUME_MORREU_CEDO_MS } from "./constantes.js";
+import { inspecionarRolloutPorId } from "../provedores/codex-rollout.js";
+import { configDirDoClaude } from "../provedores/claude.js";
+import { codexHomeDe } from "../provedores/codex.js";
+import { inspecionarArquivoDaSessao } from "../transcript.js";
 import { cancelarQuietoDeBoot, cancelarStopPendente } from "./eventos.js";
+import { cancelarReintentoDaFila, devolverSemRecibo } from "./fila.js";
 import { conferirLoginExpiradoNoTranscript, encerrarIncidenteDeLogin } from "./login.js";
+import { semAnsi } from "./telas.js";
 import { aoReceberDados, descarregarMascara } from "./terminal.js";
 import { pararVigiaDoStopPerdido, vigiarRolloutDoCodex, vigiarStopPerdido } from "./vigias.js";
 
@@ -25,7 +33,115 @@ import { pararVigiaDoStopPerdido, vigiarRolloutDoCodex, vigiarStopPerdido } from
  * ou a forma de pagar mudaram desde o último spawn, porque o id da conversa antiga
  * pertence a outro CLI ou a outra conta e não abriria.
  */
-export async function subir(s: Sessao, modo: "retomar" | "nova"): Promise<"retomar" | "nova"> {
+export function subir(s: Sessao, modo: "retomar" | "nova"): Promise<"retomar" | "nova"> {
+  // `geracao` é lida já aqui, antes de qualquer espera: uma parada ou um revive DEPOIS deste pedido cancela a subida, mesmo que ela ainda esteja na fila.
+  const geracaoNoPedido = s.geracao;
+  const entrar = (): Promise<"retomar" | "nova"> => enfileirarSubida(s, modo, geracaoNoPedido);
+  // Um revive em curso decide qual conversa vale: quem chega no meio dele (resume, login, auto-restart)
+  // espera ele terminar, senão o resume passava na frente e subia a conversa ORIGINAL.
+  if (s.reviveEmCurso) return s.reviveEmCurso.then(entrar, entrar);
+  return entrar();
+}
+
+/** Fila reservada ANTES de qualquer await: duas chamadas que esperavam a mesma faxina passavam juntas
+ *  pela guarda `s.proc` ainda nula e faziam dois spawn. A segunda agora só roda depois da primeira
+ *  e cai em "pedido de subir ignorado". O erro da anterior vai para o chamador dela, não envenena a fila. */
+function enfileirarSubida(s: Sessao, modo: "retomar" | "nova", geracaoNoPedido: number): Promise<"retomar" | "nova"> {
+  const seguir = (): Promise<"retomar" | "nova"> => subirSerializado(s, modo, geracaoNoPedido);
+  const minha = s.filaDeSubida.then(seguir, seguir);
+  s.filaDeSubida = minha;
+  return minha;
+}
+
+/**
+ * Sessão NOVA guardando a anterior, como uma operação só: espera o claude antigo morrer (e o grupo dele
+ * ser varrido) e sobe o novo. Com os dois vivos ao mesmo tempo o novo caiu com código 129 meio segundo
+ * depois de subir (Wells, 30/10/2026). Dois revives simultâneos dividem a mesma operação.
+ * Um parar() (remove, suspender) durante a espera cancela a subida, inclusive antes de o PTY antigo sair.
+ */
+export function reviver(s: Sessao): Promise<void> {
+  if (s.reviveEmCurso) return s.reviveEmCurso;
+  s.geracao++;
+  const op = (async () => {
+    // O parar() roda na parte síncrona de pararEEsperar: a marca lida logo depois já o inclui,
+    // e qualquer parada posterior (a do remove) a torna velha. Pedidos de subir anteriores ao revive ficam velhos também.
+    const parada = pararEEsperar(s, "revive");
+    const marca = s.geracao;
+    await parada;
+    // Direto na fila, sem passar pela espera do revive: esperar por si mesmo seria um deadlock.
+    await enfileirarSubida(s, "nova", marca);
+  })().finally(() => {
+    if (s.reviveEmCurso === op) s.reviveEmCurso = null;
+  });
+  s.reviveEmCurso = op;
+  return op;
+}
+
+/** O histórico do id existe no disco? Claude: o mesmo transcript que o painel lê (transcript.ts), procurado na pasta de
+ *  configuração que o motor realmente usa (configDirDoClaude). Codex: o rollout, em qualquer dia com sessão (o limite
+ *  de 45 dias da busca do vigia não serve aqui, porque uma conversa antiga ainda abre e abandoná-la por engano é pior
+ *  que a falha de 4 s); o caminho achado vai para o vigia, que não o procuraria de novo só nos últimos 45 dias.
+ *  Só a ausência comprovada (ENOENT) leva à sessão nova. Qualquer outro erro de leitura (permissão, pasta que não
+ *  abre) conta como existente e mantém o --resume, como era antes, com um aviso no log. */
+function conversaNoDisco(s: Sessao, ctx: CtxMotor, sessionId: string): { existe: boolean; rollout: string | null } {
+  if (s.motor.provedor === "codex") {
+    const home = ctx.env.CODEX_HOME ?? codexHomeDe({ auth: ctx.escolha.auth, env: ctx.env, cwd: ctx.cwd, id: ctx.id });
+    const r = inspecionarRolloutPorId(sessionId, home);
+    if (r.estado === "inconclusivo") {
+      log.aviso(
+        s.a("pty"),
+        `não consegui conferir se o rollout da sessão ${sessionId} está no disco (${r.motivo}); mantenho o --resume em vez de abandonar a conversa`,
+      );
+      return { existe: true, rollout: null };
+    }
+    return { existe: r.estado === "achou", rollout: r.estado === "achou" ? r.arquivo : null };
+  }
+  const r = inspecionarArquivoDaSessao(sessionId, configDirDoClaude(ctx));
+  if (r.estado === "inconclusivo") {
+    log.aviso(
+      s.a("pty"),
+      `não consegui conferir se o histórico da sessão ${sessionId} está no disco (${r.motivo}); mantenho o --resume em vez de abandonar a conversa`,
+    );
+    return { existe: true, rollout: null };
+  }
+  return { existe: r.estado === "achou", rollout: null };
+}
+
+async function subirSerializado(s: Sessao, modo: "retomar" | "nova", geracaoNoPedido: number): Promise<"retomar" | "nova"> {
+  // Se o PTY anterior saiu sozinho, o grupo dele pode ainda ter filhos vivos: espera a faxina
+  // terminar para nunca ter dois claude na mesma sessão (Layla, 30/10/2026).
+  // Em laço: enquanto se espera, a saída de outro PTY pode ter começado uma varredura nova.
+  while (s.saidaPendente || s.varreduras.size > 0) {
+    await Promise.all([s.saidaPendente, ...s.varreduras]);
+  }
+  // parar() com s.proc nulo (revive esperando a faxina) não tinha o que matar e respondia "parado",
+  // mas o claude subia mesmo assim quando a faxina acabava.
+  if (s.geracao !== geracaoNoPedido) {
+    log.info(
+      s.a("pty"),
+      `pedido de subir (${modo}) cancelado: chegou uma parada ou um revive enquanto ele esperava a faxina do PTY anterior`,
+    );
+    return modo;
+  }
+  if (s.grupoQueSobrou !== null) {
+    const pgid = s.grupoQueSobrou;
+    if (grupoVivo(pgid)) {
+      const cmd = `ps -o pid,pgid,stat,cmd -g ${pgid}`;
+      log.erro(
+        s.a("pty"),
+        `não subo outro ${s.motor.binario}: o processo antigo (pid/pgid ${pgid}) continuou com processos vivos depois do SIGTERM e do SIGKILL, e um segundo agente na mesma sessão corrompe a conversa`,
+        `conferir com "${cmd}" e encerrar à mão; na próxima tentativa de subir o runner confere de novo`,
+      );
+      s.mudar({
+        status: "errored",
+        error: `O processo antigo do agente (pid/pgid ${pgid}) não morreu e ainda segura a sessão. Para conferir: ${cmd}. Quando ele sumir, tente subir de novo.`,
+        statusReason: "runner:antigo-vivo",
+      });
+      return modo;
+    }
+    log.info(s.a("pty"), `o grupo antigo (pgid ${pgid}) sumiu; sigo com o spawn`);
+    s.grupoQueSobrou = null;
+  }
   if (s.proc) {
     log.info(s.a("pty"), `pedido de subir ignorado: já existe PTY vivo (pid ${s.proc.pid})`);
     return s.modoDoUltimoSpawn ?? modo;
@@ -35,13 +151,8 @@ export async function subir(s: Sessao, modo: "retomar" | "nova"): Promise<"retom
 
   const { escolha, problemas, catalogo } = s.lerEscolha();
   for (const p of problemas) log.erro(s.a("escolha"), p.motivo, p.comoResolver);
-  const motorMudou = s.motor.provedor !== escolha.provedor;
   s.escolhaVigente = escolha;
   s.motor = motorDe(escolha.provedor);
-  if (motorMudou) {
-    s.hooksVivos = false;
-    s.estado.hookActive = false;
-  }
 
   // O id guardado só abre no CLI e na conta que o criaram. Sem `escolha` gravada (estado
   // de antes desta função existir) o CLI era o Claude.
@@ -59,6 +170,22 @@ export async function subir(s: Sessao, modo: "retomar" | "nova"): Promise<"retom
         `então subo uma conversa NOVA e guardo a antiga em previousSessionId`,
     );
     modo = "nova";
+  }
+
+  // Restrições do dono: a conta conectada pode ser de uma organização com política remota, que vence a trava
+  // local. Vale para abrir e para retomar (as duas passam por aqui). Sem restrição ativa nada muda.
+  if (escolha.provedor === "claude") {
+    const conf = await conferirContaComRestricoes(s.ambienteDaEscolha(escolha, catalogo).env, s.descritor.config.cwd);
+    if (!conf.ok) {
+      recusarPorRestricao(s, conf.mensagem, conf.comoResolver);
+      s.modoDoUltimoSpawn = modo;
+      return modo;
+    }
+    // A conferência é um await: uma parada ou um revive que chegaram nela cancelam a subida.
+    if (s.geracao !== geracaoNoPedido) {
+      log.info(s.a("pty"), `pedido de subir (${modo}) cancelado: chegou uma parada ou um revive durante a conferência da conta`);
+      return modo;
+    }
   }
 
   const ctx = montarCtx(s, escolha, catalogo);
@@ -119,9 +246,34 @@ export async function subir(s: Sessao, modo: "retomar" | "nova"): Promise<"retom
     return modo;
   }
 
+  // O preparo é um await de segundos (login por chave do Codex): uma parada ou um revive que cheguem
+  // nele também cancelam a subida. Ainda não mexemos no sessionId, então nada da conversa muda.
+  if (s.geracao !== geracaoNoPedido) {
+    for (const f of ctx.limpezas) f();
+    log.info(s.a("pty"), `pedido de subir (${modo}) cancelado: chegou uma parada ou um revive durante o preparo do ${s.motor.binario}`);
+    s.mudar({ status: s.estado.sessionId ? "resumable" : "stopped", statusReason: "runner:subida-cancelada" });
+    return modo;
+  }
+
+  // Um id que nunca gravou conversa (a sessão morreu antes de o primeiro pedido virar turno) não abre: o
+  // `--resume` falharia em segundos e só então subiria uma sessão nova. Já sobe a nova, sem a falha.
+  let rolloutDaRetomada: string | null = null;
+  const conversa = modo === "retomar" && s.estado.sessionId ? conversaNoDisco(s, ctx, s.estado.sessionId) : null;
+  if (conversa) rolloutDaRetomada = conversa.rollout;
+  if (conversa && !conversa.existe) {
+    log.aviso(
+      s.a("pty"),
+      `não retomo a sessão ${s.estado.sessionId}: o histórico dela não está no disco (${s.motor.provedor === "codex" ? "rollout do Codex" : "transcript do Claude"} sem esse id), ` +
+        `o que quase sempre quer dizer que ela morreu antes de o primeiro pedido virar turno. ` +
+        `Subo uma sessão NOVA e guardo a antiga em previousSessionId`,
+    );
+    modo = "nova";
+  }
+
   let args: string[];
   if (modo === "retomar" && s.estado.sessionId) {
     args = s.motor.argsRetomar(ctx, s.estado.sessionId);
+    s.spawnSemRetomada = false;
     s.retomando = { sessionId: s.estado.sessionId, em: Date.now() };
     s.mudar({ status: "spawning", error: null, statusReason: "runner:resume" });
     log.info(s.a("pty"), `retomando a sessão ${s.estado.sessionId}`);
@@ -141,6 +293,7 @@ export async function subir(s: Sessao, modo: "retomar" | "nova"): Promise<"retom
       statusReason: "runner:sessao-nova",
     });
     args = s.motor.argsNova(ctx);
+    s.spawnSemRetomada = true;
     log.info(
       s.a("pty"),
       `sessão nova ${novo ?? "(o id será descoberto no rollout do Codex)"}` +
@@ -148,7 +301,7 @@ export async function subir(s: Sessao, modo: "retomar" | "nova"): Promise<"retom
     );
   }
   s.modoDoUltimoSpawn = modo;
-  await spawn(s, ctx, args);
+  await spawn(s, ctx, args, modo === "retomar" ? rolloutDaRetomada : null);
 
   // Depois do spawn, e não antes: o `mudar` do spawn põe `spawning`, e este
   // aqui é que fica valendo. Sem isto o boot-timer de 8s marcaria `idle` e o
@@ -160,7 +313,9 @@ export async function subir(s: Sessao, modo: "retomar" | "nova"): Promise<"retom
   return modo;
 }
 
-export async function spawn(s: Sessao, ctx: CtxMotor, args: string[]): Promise<void> {
+const { Terminal } = xtermHeadless;
+
+export async function spawn(s: Sessao, ctx: CtxMotor, args: string[], rolloutDaRetomada: string | null = null): Promise<void> {
   const cwd = ctx.cwd;
   const binario = s.motor.binario;
 
@@ -188,28 +343,56 @@ export async function spawn(s: Sessao, ctx: CtxMotor, args: string[]): Promise<v
     return;
   }
   s.proc = esteProc;
+  s.subagentesAtivos.clear();
 
   log.info(s.a("pty"), `PTY de pé, pid ${esteProc.pid}`);
   s.buffer = [];
   s.bufferBytes = 0;
+  // Um emulador por spawn, do mesmo tamanho do PTY: a tela do terminal novo começa limpa, e o anterior é descartado.
+  s.emulador?.dispose();
+  s.emulador = new Terminal({ cols: 120, rows: 40, scrollback: 200, allowProposedApi: true });
+  s.emuladorNaoConfiavel = null;
+  s.emuladorPendente = 0;
+  s.ptyPausadoPeloEmulador = false;
   s.caudaDaTela = "";
   s.spawnEm = Date.now();
+  // Hooks vivos é uma prova DESTE terminal: o do spawn anterior não vale para o novo (semHooksDeVerdade e o
+  // recibo dependem disso).
+  s.hooksVivos = false;
+  s.estado.hookActive = false;
+  // A caixa do terminal novo está vazia: o rascunho do dono no terminal antigo não suspende mais nada.
+  s.digitacaoSuspensaEm = null;
+  // O Enter que o dono deu no terminal ANTIGO nunca vira recibo do novo: sem isto o primeiro pedido do terminal novo seria
+  // tratado como ambíguo e retido como incerto.
+  s.enterManualPendente = null;
   s.mudar({ status: "spawning", statusReason: "runner:spawn" });
   // O id da conversa só vale para este CLI e esta conta: grava de quem é, para o boot seguinte decidir.
   gravarEstado({ escolha: ctx.escolha }, s.arquivoDeEstado);
 
   const pararVigias: Array<() => void> = [];
-  if (s.motor.provedor === "codex") pararVigias.push(vigiarRolloutDoCodex(s, esteProc, ctx));
+  if (s.motor.provedor === "codex") pararVigias.push(vigiarRolloutDoCodex(s, esteProc, ctx, rolloutDaRetomada));
 
   // Uma máscara por spawn: o que o CLI escreve passa por ela antes de chegar ao buffer da tela e ao painel.
   const mascara = new MascaraDeFluxo(s.segredosParaMascara());
   s.mascaraAtual = mascara;
-  esteProc.onData((d) => aoReceberDados(s, d, mascara));
+  esteProc.onData((d) => {
+    // PTY largado por parar(): o que ele ainda escreve não pode sujar o buffer nem o status do atual.
+    if (s.proc !== esteProc) return;
+    aoReceberDados(s, d, mascara);
+  });
   esteProc.onExit(({ exitCode, signal }) => {
-    descarregarMascara(s, mascara);
-    pararVigiaDoStopPerdido(s);
     for (const parar of pararVigias) parar();
     for (const f of ctx.limpezas) f();
+    // O líder do grupo morreu, mas o claude cria filhos (servidores MCP, subshells) no mesmo grupo,
+    // e eles não morrem junto quando o líder cai por sinal. Sem varrer o grupo aqui, o runner subia
+    // um claude novo ao lado dos órfãos. Vale para toda saída, pedida ou não.
+    // Conjunto, não slot único: o onExit atrasado de um PTY largado pode chegar com a varredura do PTY
+    // novo em curso, e sobrescrever a marca deixaria o subir() seguir com o grupo novo ainda vivo.
+    const minha: Promise<void> = varrerGrupoOrfao(s, esteProc.pid, exitCode, signal).finally(() => {
+      s.varreduras.delete(minha);
+    });
+    s.varreduras.add(minha);
+    varreduraDoPty.set(esteProc, minha);
     // Saída de um PTY que parar() já tinha largado: o kill é assíncrono, e o
     // evento chega depois que a sessão pode ter subido outro PTY (suspensa e
     // acordada logo em seguida, ou revive). Tratar como saída "do atual"
@@ -218,6 +401,8 @@ export async function spawn(s: Sessao, ctx: CtxMotor, args: string[]): Promise<v
       log.info(s.a("pty"), `PTY antigo (pid ${esteProc.pid}) terminou depois de ter sido encerrado de propósito (código ${exitCode})`);
       return;
     }
+    descarregarMascara(s, mascara);
+    pararVigiaDoStopPerdido(s);
     aoSair(s, exitCode, signal);
   });
 
@@ -225,20 +410,54 @@ export async function spawn(s: Sessao, ctx: CtxMotor, args: string[]): Promise<v
 
   // Rede de segurança do boot: se nenhum hook chegar (settings recusado, versão
   // do CLI sem hooks), o agente não pode ficar preso em "spawning" para sempre.
-  setTimeout(() => {
+  // Mas "quieto" não é "pronto": um Claude travado (hooks sem processos no cgroup, 18/11/2026) também fica
+  // quieto, e soltar a fila ali digita o pedido numa caixa que nunca vira turno. No Claude o idle sem hook
+  // exige o prompt na tela ou o teto de espera, e o teto avisa no log.
+  let avisouEspera = false;
+  const olharBoot = (primeira: boolean): void => {
     if (s.estado.status !== "spawning" || s.proc !== esteProc) return;
-    // Um agente sem credencial não está `idle`: ele está parado numa tela de
-    // login. Dizer `idle` aqui foi o que fez o painel mentir por horas.
-    const semLogin = s.recusaDoMotor();
-    if (semLogin) {
-      s.mudar({ status: "errored", error: semLogin.mensagem, statusReason: "runner:sem-login" });
+    if (primeira) {
+      // Um agente sem credencial não está `idle`: ele está parado numa tela de
+      // login. Dizer `idle` aqui foi o que fez o painel mentir por horas.
+      const semLogin = s.recusaDoMotor();
+      if (semLogin) {
+        s.mudar({ status: "errored", error: semLogin.mensagem, statusReason: "runner:sem-login" });
+        return;
+      }
+      // A credencial existe, mas o fim do transcript pode já dizer que ela morreu (runner reiniciado
+      // com a conta expirada): idle aqui seria o mesmo silêncio que este incidente nasceu para acabar.
+      if (conferirLoginExpiradoNoTranscript(s, 0, "boot-timer")) return;
+    }
+    if (s.motor.usaHooks && !s.hooksVivos) {
+      if (semAnsi(s.caudaDaTela).includes("? for shortcuts")) {
+        s.mudar({ status: "idle", statusReason: "runner:boot-timer (prompt na tela, sem SessionStart)" });
+        return;
+      }
+      const desdeSpawn = Date.now() - s.spawnEm;
+      if (desdeSpawn < s.tetoBootSemSinalMs) {
+        if (!avisouEspera) {
+          avisouEspera = true;
+          log.info(
+            s.a("estado"),
+            `o SessionStart não chegou em ${Math.round(desdeSpawn / 1000)}s e a tela ainda não mostra o prompt pronto; ` +
+              `espero até ${Math.round(s.tetoBootSemSinalMs / 1000)}s antes de liberar a fila`,
+          );
+        }
+        setTimeout(() => olharBoot(false), 500).unref();
+        return;
+      }
+      log.aviso(
+        s.a("estado"),
+        `nenhum hook chegou em ${Math.round(desdeSpawn / 1000)}s desde o spawn e a tela não mostra o prompt pronto; ` +
+          `marquei idle assim mesmo para a fila não ficar presa, e o primeiro texto pode cair num ${s.motor.binario} travado. ` +
+          `Conferir os hooks do agente (limite de processos do container, runner-hook.mjs e a porta do runner) e a tela do terminal (GET /api/agents/:id/terminal)`,
+      );
+      s.mudar({ status: "idle", statusReason: `runner:boot-timer ${Math.round(s.tetoBootSemSinalMs / 1000)}s sem hook` });
       return;
     }
-    // A credencial existe, mas o fim do transcript pode já dizer que ela morreu (runner reiniciado
-    // com a conta expirada): idle aqui seria o mesmo silêncio que este incidente nasceu para acabar.
-    if (conferirLoginExpiradoNoTranscript(s, 0, "boot-timer")) return;
-    s.mudar({ status: "idle", statusReason: "runner:boot-timer 8s" });
-  }, 8_000).unref();
+    s.mudar({ status: "idle", statusReason: `runner:boot-timer ${Math.round(s.bootTimerMs / 1000)}s` });
+  };
+  setTimeout(() => olharBoot(true), s.bootTimerMs).unref();
 }
 
 /**
@@ -262,6 +481,12 @@ export function esperarLogin(s: Sessao): void {
   s.esperandoLogin.unref?.();
 }
 
+/** A conta conectada não serve com as restrições do dono: a sessão fica sem abrir, com o motivo e o que fazer. */
+export function recusarPorRestricao(s: Sessao, mensagem: string, comoResolver: string): void {
+  s.mudar({ status: "errored", error: `${mensagem} O que fazer: ${comoResolver}.`, statusReason: "runner:restricao-conta" });
+  log.erro(s.a("restricoes"), mensagem, comoResolver);
+}
+
 export function trocarPorSessaoLimpa(s: Sessao): void {
   if (s.esperandoLogin) {
     clearInterval(s.esperandoLogin);
@@ -280,16 +505,28 @@ export function trocarPorSessaoLimpa(s: Sessao): void {
  *  para voltar: é o estado que faz o painel mostrar o botão de acordar em vez
  *  de dizer que a plataforma sumiu. */
 export function parar(s: Sessao, motivo: string, statusReason?: string): void {
+  // Antes da guarda: com s.proc nulo ainda pode haver um subir() esperando a faxina, e é ele que cancelamos.
+  s.geracao++;
   if (!s.proc) return;
+  // Parada pedida nunca é "retomada que falhou". O kill é assíncrono e o `encerrando` volta a
+  // false antes de a saída chegar; sem esquecer a retomada aqui, o SIGTERM no meio de uma
+  // retomada (restart logo depois do boot) virava "a sessão não abriu" e o runner trocava a
+  // conversa por uma sessão nova (Layla, jaula, 31/10/2026: código 143 em 5s).
+  s.retomando = null;
+  const antigoProc = s.proc;
   s.encerrando = true;
   try {
     s.proc.kill();
   } catch (err) {
     log.aviso(s.a("pty"), `kill do pid ${s.proc.pid} reclamou: ${err instanceof Error ? err.message : err}`);
   }
+  registrarSaidaPendente(s, antigoProc);
   s.proc = null;
+  s.subagentesAtivos.clear();
   s.encerrando = false;
   cancelarQuietoDeBoot(s);
+  cancelarReintentoDaFila(s);
+  devolverSemRecibo(s, "o terminal foi encerrado antes do recibo");
   if (s.mascaraAtual) descarregarMascara(s, s.mascaraAtual);
   s.mudar({
     status: s.estado.sessionId ? "resumable" : "stopped",
@@ -303,10 +540,12 @@ export function parar(s: Sessao, motivo: string, statusReason?: string): void {
  *  janela em que o dono escolheu um modo e outro continua gastando (B6, card 4,
  *  12/10/2026). O SIGHUP do parar() não basta se o CLI o ignora; passado o prazo,
  *  vai SIGKILL no grupo inteiro (o node-pty faz o filho líder de sessão, então
- *  -pid pega também os servidores MCP). Nunca lança. */
-export async function pararEEsperar(s: Sessao, motivo: string, prazoMs = 5_000): Promise<void> {
+ *  -pid pega também os servidores MCP). Nunca lança. Devolve true quando a morte
+ *  foi confirmada (evento de saída ou grupo sem processos) e false quando o
+ *  processo continua vivo depois do SIGKILL. */
+export async function pararEEsperar(s: Sessao, motivo: string, prazoMs = 5_000): Promise<boolean> {
   const antigo = s.proc;
-  if (!antigo) return;
+  if (!antigo) return true;
   const pid = antigo.pid;
   let saiu = false;
   let acordar: () => void = () => {};
@@ -330,7 +569,7 @@ export async function pararEEsperar(s: Sessao, motivo: string, prazoMs = 5_000):
   };
 
   await esperar(prazoMs);
-  if (saiu) return;
+  if (saiu) return true;
 
   let forcou = "mandei SIGKILL no grupo do processo";
   try {
@@ -349,12 +588,49 @@ export async function pararEEsperar(s: Sessao, motivo: string, prazoMs = 5_000):
   );
 
   await esperar(2_000);
-  if (saiu) return;
+  if (saiu) return true;
+  // Sem o evento de saída, o grupo sem processos (ESRCH) também prova que o processo morreu.
+  if (!grupoVivo(pid)) return true;
+  s.grupoQueSobrou = pid;
   log.erro(
     s.a("pty"),
     `o processo antigo (pid ${pid}) continuou vivo mesmo depois do SIGKILL (${motivo}); ele pode estar rodando com o ambiente do modo antigo`,
     `conferir com "ps -o pid,cmd -p ${pid}" e encerrar esse processo à mão antes de confiar na troca`,
   );
+  return false;
+}
+
+/**
+ * Recusa por restrição com contenção confirmada: encerra o PTY (SIGHUP, 3 s de espera, SIGKILL no grupo) e só
+ * marca `runner:restricao-conta` depois de provada a morte do processo. Se não der para provar, a sessão fica
+ * em `runner:restricao-sem-contencao`: falha de segurança explícita, porque um processo com a conta
+ * incompatível pode continuar trabalhando mesmo com a recusa aparecendo no painel.
+ */
+export async function recusarPorRestricaoComContencao(s: Sessao, mensagem: string, comoResolver: string): Promise<void> {
+  let pid = s.proc?.pid;
+  // Sem PTY, pararEEsperar() volta na hora sem tocar na geração. Um subir() que ainda espera a conferência da
+  // conta (feita antes do login incompatível) não pode seguir para o spawn depois da recusa: a marca velha o cancela.
+  s.geracao++;
+  let morreu = await pararEEsperar(s, "conta incompatível com as restrições", 3_000);
+  // pararEEsperar() devolve true na hora quando s.proc já é nulo, mas um PTY largado antes (saída pendente) ou um
+  // grupo que sobrou podem continuar vivos: só vale a recusa com todos confirmadamente mortos.
+  const vivos = await conterProcessosLargados(s);
+  if (vivos.length > 0) {
+    morreu = false;
+    pid = vivos[0];
+  }
+  if (morreu) {
+    recusarPorRestricao(s, mensagem, comoResolver);
+    return;
+  }
+  const quemReiniciar = `dgclaw agente reiniciar ${s.descritor.slug}`;
+  const detalhe = `Recusei a conta incompatível com as restrições, mas não consegui confirmar que o processo do agente (pid ${pid}) parou: ele pode continuar trabalhando com a conta nova.`;
+  s.mudar({
+    status: "errored",
+    error: `${detalhe} O que fazer: reiniciar o agente com ${quemReiniciar}.`,
+    statusReason: "runner:restricao-sem-contencao",
+  });
+  log.erro(s.a("restricoes"), `${detalhe} Motivo da recusa: ${mensagem}`, `reiniciar o agente com ${quemReiniciar}; conferir com "ps -o pid,pgid,stat,cmd -g ${pid}"`);
 }
 
 /** Dorme uma sessão PARALELA para devolver memória. Ela fica `resumable` e a
@@ -380,11 +656,155 @@ export function suspender(s: Sessao, motivo: string): boolean {
   return true;
 }
 
+/** Garante a morte dos processos que parar() largou (saída pendente) e do grupo que sobrou de uma parada anterior:
+ *  espera a saída pendente por até 3 s, manda SIGKILL no grupo (ou no pid) de quem ainda vive e confirma a morte
+ *  por até 2 s. Devolve os pids que continuam vivos (e deixa `grupoQueSobrou` apontando para o primeiro). Nunca lança. */
+async function conterProcessosLargados(s: Sessao): Promise<number[]> {
+  const pids = new Set<number>(s.pidsPendentes);
+  if (s.grupoQueSobrou !== null) pids.add(s.grupoQueSobrou);
+  if (s.saidaPendente) {
+    let timer: NodeJS.Timeout | undefined;
+    const limite = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, 3_000);
+      timer.unref();
+    });
+    await Promise.race([s.saidaPendente, limite]);
+    if (timer) clearTimeout(timer);
+  }
+  if (s.grupoQueSobrou !== null) pids.add(s.grupoQueSobrou);
+  const vivos: number[] = [];
+  for (const pid of pids) {
+    if (pid <= 1 || pid === process.pid || !grupoVivo(pid)) {
+      if (s.grupoQueSobrou === pid) s.grupoQueSobrou = null;
+      continue;
+    }
+    let forcou = "mandei SIGKILL no grupo do processo";
+    try {
+      process.kill(-pid, "SIGKILL");
+    } catch {
+      forcou = "mandei SIGKILL só no processo";
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch (err) {
+        forcou = `tentei o SIGKILL e não consegui (${err instanceof Error ? err.message : err})`;
+      }
+    }
+    log.aviso(s.a("pty"), `o processo largado (pid ${pid}) ainda estava vivo na recusa por restrição da conta; ${forcou}`);
+    const limite = Date.now() + 2_000;
+    while (Date.now() < limite && grupoVivo(pid)) await new Promise((r) => setTimeout(r, 50));
+    if (grupoVivo(pid)) {
+      vivos.push(pid);
+      s.grupoQueSobrou = pid;
+      log.erro(
+        s.a("pty"),
+        `o processo largado (pid ${pid}) continuou vivo mesmo depois do SIGKILL na recusa por restrição da conta`,
+        `conferir com "ps -o pid,pgid,stat,cmd -g ${pid}" e encerrar à mão`,
+      );
+    } else if (s.grupoQueSobrou === pid) {
+      s.grupoQueSobrou = null;
+    }
+  }
+  return vivos;
+}
+
+/** O grupo `-pgid` ainda tem algum processo? (EPERM também conta como vivo.) */
+function grupoVivo(pgid: number): boolean {
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/** Prazo máximo que subir() espera um PTY largado por parar() sair e ter o grupo varrido. */
+const PRAZO_SAIDA_PENDENTE_MS = 8_000;
+
+/** A varredura de cada PTY, para o onExit dele esperar a DELE e não a que estiver em curso. */
+const varreduraDoPty = new WeakMap<object, Promise<void>>();
+
+/** Chamada por parar() NO MOMENTO em que larga o PTY: cria a promessa que subir() espera, para nenhum
+ *  segundo claude nascer antes de o antigo sair e o grupo dele ser varrido. Se o prazo vence com o
+ *  grupo ainda vivo, anota em `grupoQueSobrou` e subir() recusa. */
+function registrarSaidaPendente(s: Sessao, antigo: Sessao["proc"]): void {
+  if (!antigo) return;
+  const pid = antigo.pid;
+  s.pidsPendentes.add(pid);
+  const pend = new Promise<void>((resolve) => {
+    let saiu = false;
+    const prazo = setTimeout(() => {
+      // Saída já chegou: a varredura está em curso e é ela que resolve (o prazo não pode passar na frente).
+      if (saiu) return;
+      if (grupoVivo(pid)) s.grupoQueSobrou = pid;
+      resolve();
+    }, PRAZO_SAIDA_PENDENTE_MS);
+    // O listener do spawn (que inicia a varredura) foi registrado antes deste, então já rodou.
+    antigo.onExit(() => {
+      saiu = true;
+      void (async () => {
+        await varreduraDoPty.get(antigo);
+        clearTimeout(prazo);
+        resolve();
+      })();
+    });
+  }).finally(() => {
+    s.pidsPendentes.delete(pid);
+    if (s.saidaPendente === pend) s.saidaPendente = null;
+  });
+  s.saidaPendente = pend;
+}
+
+/** Garante que não sobra processo no grupo `-pid` de um PTY que saiu: SIGTERM, curta espera, SIGKILL.
+ *  O node-pty faz o filho líder de uma sessão nova, então o grupo é só dele (nunca o do runner).
+ *  Nunca lança. */
+async function varrerGrupoOrfao(s: Sessao, pid: number, exitCode: number, signal?: number): Promise<void> {
+  const vivo = (): boolean => grupoVivo(pid);
+  const esperarMorrer = async (ms: number): Promise<boolean> => {
+    const limite = Date.now() + ms;
+    while (Date.now() < limite) {
+      if (!vivo()) return true;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    return !vivo();
+  };
+  if (pid <= 1 || pid === process.pid || !vivo()) return;
+  const sobrou = (): void => {
+    s.grupoQueSobrou = pid;
+  };
+  const area = s.a("pty");
+  const saida = `código ${exitCode}${signal ? `, sinal ${signal}` : ""}`;
+  try {
+    process.kill(-pid, "SIGTERM");
+  } catch (err) {
+    log.erro(area, `o PTY (pid ${pid}) saiu (${saida}) deixando processos no grupo, e o SIGTERM no grupo falhou: ${err instanceof Error ? err.message : err}`, `conferir com "ps -o pid,pgid,cmd -g ${pid}" e encerrar à mão antes de confiar que só há um claude`);
+    sobrou();
+    return;
+  }
+  if (await esperarMorrer(1_500)) {
+    log.aviso(area, `o PTY (pid ${pid}) saiu (${saida}) deixando processos no grupo; encerrei o grupo com SIGTERM`);
+    return;
+  }
+  try {
+    process.kill(-pid, "SIGKILL");
+  } catch {
+    // o grupo pode ter acabado entre o teste e o kill; a conferência abaixo decide
+  }
+  if (await esperarMorrer(1_000)) {
+    log.aviso(area, `o PTY (pid ${pid}) saiu (${saida}) deixando processos no grupo que ignoraram o SIGTERM; encerrei o grupo com SIGKILL`);
+    return;
+  }
+  sobrou();
+  log.erro(area, `o grupo do PTY (pid ${pid}) continuou com processos vivos depois do SIGTERM e do SIGKILL (saída: ${saida})`, `conferir com "ps -o pid,pgid,stat,cmd -g ${pid}"; processo em estado D (disco) não morre, e o claude novo pode ter um irmão antigo na mesma sessão`);
+}
+
 export function aoSair(s: Sessao, exitCode: number, signal?: number): void {
   log.info(s.a("pty"), `PTY saiu (código ${exitCode}${signal ? `, sinal ${signal}` : ""})`);
   s.proc = null;
+  s.subagentesAtivos.clear();
   cancelarStopPendente(s);
   cancelarQuietoDeBoot(s);
+  cancelarReintentoDaFila(s);
+  devolverSemRecibo(s, `o terminal saiu com código ${exitCode} antes do recibo`);
   const retomada = s.retomando;
   s.retomando = null;
   if (s.encerrando) return;
